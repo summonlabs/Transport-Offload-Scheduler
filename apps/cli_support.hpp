@@ -3,11 +3,15 @@
 #ifndef TOS_APPS_CLI_SUPPORT_HPP
 #define TOS_APPS_CLI_SUPPORT_HPP
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace tos_cli {
@@ -28,18 +32,45 @@ struct Arguments {
     }
     return fallback;
   }
-  [[nodiscard]] std::uint64_t get_u64(std::string_view name, std::uint64_t fallback = 0) const {
+  /// A decimal or 0x-prefixed number. Anything else ends the program as a usage error:
+  /// a number read only in part, or wrapped, would silently mean another value.
+  [[nodiscard]] std::uint64_t get_u64(std::string_view name, std::uint64_t fallback = 0,
+                                      std::uint64_t maximum = UINT64_MAX) const {
+    if (!has(name)) return fallback;
     const std::string text = get(name);
-    if (text.empty()) return fallback;
-    return std::strtoull(text.c_str(), nullptr, 0);
+    std::string_view digits = text;
+    int base = 10;
+    if (digits.size() > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+      base = 16;
+      digits.remove_prefix(2);
+    }
+    std::uint64_t value = 0;
+    const char* end = digits.data() + digits.size();
+    const auto parsed = std::from_chars(digits.data(), end, value, base);
+    if (digits.empty() || parsed.ec != std::errc{} || parsed.ptr != end || value > maximum) {
+      std::cerr << "--" << name << " needs a number up to " << maximum << ", got '" << text << "'"
+                << std::endl;
+      std::exit(2);
+    }
+    return value;
   }
   [[nodiscard]] std::uint16_t get_u16(std::string_view name, std::uint16_t fallback = 0) const {
-    return static_cast<std::uint16_t>(get_u64(name, fallback));
+    return static_cast<std::uint16_t>(get_u64(name, fallback, UINT16_MAX));
   }
-  [[nodiscard]] int get_int(std::string_view name, int fallback = 0) const {
-    const std::string text = get(name);
-    if (text.empty()) return fallback;
-    return static_cast<int>(std::strtol(text.c_str(), nullptr, 10));
+  [[nodiscard]] std::uint32_t get_u32(std::string_view name, std::uint32_t fallback = 0) const {
+    return static_cast<std::uint32_t>(get_u64(name, fallback, UINT32_MAX));
+  }
+
+  /// A misspelled option must not be ignored: without "--persist", for example, nothing
+  /// would be saved. Prints the first unknown one and returns false.
+  [[nodiscard]] bool only_known(std::initializer_list<std::string_view> known) const {
+    for (const auto& option : options) {
+      if (std::find(known.begin(), known.end(), option.first) == known.end()) {
+        std::cerr << "unknown option --" << option.first << std::endl;
+        return false;
+      }
+    }
+    return true;
   }
 };
 

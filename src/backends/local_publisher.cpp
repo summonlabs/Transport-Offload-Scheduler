@@ -63,11 +63,13 @@ Status LocalDomainPublisher::sync() {
       published_generations_[record.id.value()] = record.generation;
     }
 
-    if (record.capability.capability.operations != existing.capability.capability.operations ||
-        record.capability.capability.flags != existing.capability.capability.flags ||
-        record.capability.capability.max_payload_bytes !=
-            existing.capability.capability.max_payload_bytes ||
-        record.capability.capability.queue_capacity != existing.capability.capability.queue_capacity) {
+    // Every part of the claim counts, above all whether it is still proof: a withdrawn or
+    // narrowed capability that is not published would stay eligible.
+    CapabilitySet offered = record.capability.capability;
+    offered.canonicalize();
+    if (offered != existing.capability.capability ||
+        record.capability.authoritative != existing.capability.authoritative ||
+        record.capability.provenance != existing.capability.provenance) {
       const Status capability = scheduler_->publish_capability(capability_record);
       if (!capability) return capability;
     }
@@ -118,16 +120,20 @@ Status LocalDomainPublisher::publish_load() {
 
 Status LocalDomainPublisher::withdraw_missing() {
   const std::vector<ExecutionDomainRecord> discovered = backend_->discover_domains();
-  std::vector<ExecutionDomainId> live;
+  std::vector<std::uint64_t> live;
   live.reserve(discovered.size());
-  for (const ExecutionDomainRecord& record : discovered) live.push_back(record.id);
-  for (const auto& entry : scheduler_->domains().all()) {
-    const bool still_present = std::find(live.begin(), live.end(), entry.id) != live.end();
-    if (!still_present) {
-      const Status removed = scheduler_->remove_domain(entry.id);
-      if (!removed) return removed;
-      published_generations_.erase(entry.id.value());
+  for (const ExecutionDomainRecord& record : discovered) live.push_back(record.id.value());
+
+  // Only what this publisher published: other backends and remote workers have domains in
+  // the same registry.
+  for (auto entry = published_generations_.begin(); entry != published_generations_.end();) {
+    if (std::find(live.begin(), live.end(), entry->first) != live.end()) {
+      ++entry;
+      continue;
     }
+    const Status removed = scheduler_->remove_domain(ExecutionDomainId(entry->first));
+    if (!removed && removed.code != "domain.not_registered") return removed;
+    entry = published_generations_.erase(entry);
   }
   return Status::success();
 }

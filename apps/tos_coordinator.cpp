@@ -31,6 +31,12 @@ Prints "COORDINATOR_READY <port> <epoch>" on stdout once it is serving.)");
     return 0;
   }
 
+  if (!arguments.only_known({"bind", "port", "host-node", "state", "persist", "no-recovery",
+                             "reserve", "slots", "offload-requirement", "preference",
+                             "max-sessions", "log-level"})) {
+    return 2;
+  }
+
   dist::CoordinatorConfig config;
   config.bind_host = arguments.get("bind", "127.0.0.1");
   config.port = arguments.get_u16("port", 0);
@@ -39,6 +45,18 @@ Prints "COORDINATOR_READY <port> <epoch>" on stdout once it is serving.)");
   config.scheduler.host_node = arguments.get("host-node", "local.host");
   config.scheduler.enable_persistence = arguments.has("persist") && !arguments.has("no-recovery");
   config.scheduler.state_path = arguments.get("state", "transport_offload_scheduler.state");
+  if (config.scheduler.enable_persistence &&
+      (arguments.has("reserve") || arguments.has("offload-requirement") ||
+       arguments.has("preference"))) {
+    // A recovered policy replaces a configured one of the same or an older generation, so
+    // what the operator asks for on this command line would be ignored after a restart.
+    // It is applied on top of the recovered policy instead, as its next generation.
+    const Checked<PersistedState> recovered = StateStore(config.scheduler.state_path).load();
+    if (recovered.ok() && recovered.value.has_policy) {
+      config.scheduler.policy = recovered.value.policy;
+      config.scheduler.policy.generation = recovered.value.policy.generation.next();
+    }
+  }
   if (arguments.has("reserve")) {
     config.scheduler.policy.reservation.enabled = true;
     config.scheduler.policy.reservation.per_operation[static_cast<std::size_t>(
@@ -79,6 +97,10 @@ Prints "COORDINATOR_READY <port> <epoch>" on stdout once it is serving.)");
     if (token == "error") level = LogLevel::kError;
     else if (token == "warn") level = LogLevel::kWarn;
     else if (token == "debug") level = LogLevel::kDebug;
+    else if (token != "info") {
+      std::cerr << "unknown log level: " << token << std::endl;
+      return 2;
+    }
   }
   log_set_level(level);
 

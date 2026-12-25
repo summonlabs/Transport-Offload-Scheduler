@@ -30,8 +30,8 @@ hang rather than as a failure. The verdicts are arguments over the code as writt
 |---|------|---------|
 | 1 | read -> write reentrancy | Safe: no read path takes a write lock; readers copy out |
 | 2 | mutex re-entry through completion callbacks | Safe: the sink is copied out and invoked with no channel lock held |
-| 3 | worker teardown while holding coordinator state | Safe for the teardown itself; see item 4 for the join inversion |
-| 4 | session destruction on its own reader thread | **Not proven safe - lock-across-join inversion** (`coordinator.cpp:718-725`) |
+| 3 | worker teardown while holding coordinator state | Safe for the teardown itself; see item 4 for the join |
+| 4 | session destruction on its own reader thread | Safe: the threads are moved out and joined with no coordinator lock held |
 | 5 | joining workers while holding attempt/reservation locks | Safe: no join site holds a ledger lock |
 | 6 | shutdown waiting on a queue whose consumer is blocked by shutdown-held state | Safe: the pool is drained before the channel mutex is taken |
 | 7 | event emission beneath locks | Safe by construction for hooks; one in-lock log call has no reverse edge |
@@ -146,9 +146,7 @@ the next. Since `sessions_mutex` is released first, the session lock is not in t
 only lock shared between the two halves is `sessions_mutex`, and the ordering is always "session
 lock, then release, then scheduler locks", so no cycle exists.
 
-**Caveat.** This item is about the teardown path. The *join* of these same session threads is a
-different story and is recorded as the finding under item 4: `OffloadCoordinator::stop()` joins the
-session threads while holding `sessions_mutex`, and those threads need `sessions_mutex` to finish.
+This item is about the teardown path; the *join* of these same session threads is item 4.
 
 ## 4. session destruction on its own reader thread
 
@@ -163,46 +161,20 @@ session threads while holding `sessions_mutex`, and those threads need `sessions
 - `on_session_closed()` (`:243-258`) does not destroy the session; it closes the socket, erases the
   registry entry and fences the incarnation.
 
-**The hazard.** `OffloadCoordinator::stop()` joins those threads **while holding `sessions_mutex`**:
+**The join.** Every session thread's final action is `on_session_closed(session)`, which takes
+`sessions_mutex` to erase itself. `OffloadCoordinator::stop()` therefore moves the thread handles out
+of `session_threads` under that mutex, releases it, and only then joins them. The accept loop joins
+threads of finished sessions while it holds the mutex, but only those that have set their `finished`
+flag, which they do after that final action.
 
-```cpp
-  if (impl_->accept_thread.joinable()) impl_->accept_thread.join();
-  {
-    std::lock_guard<std::mutex> lock(impl_->sessions_mutex);
-    for (std::thread& thread : impl_->session_threads) {
-      if (thread.joinable()) thread.join();
-    }
-    impl_->session_threads.clear();
-    impl_->sessions.clear();
-  }
-```
-(`src/dist/coordinator.cpp:717-725`.)
+**Why it cannot deadlock.** `stop()` waits for a session thread while it holds nothing the thread
+could need, and the accept loop waits only for threads that are past their last lock.
 
-Every session thread's final action is `on_session_closed(session)` (`:240`), which must acquire that
-same `sessions_mutex` to erase itself (`:246`) - and, while still inside a frame-handling path, it may
-need `sessions_mutex` even earlier, through `session_for_domain` (`:123-134`),
-`session_owns_domain` (`:149-153`) or the domain-publication handler (`:319-322`).
+**Verdict.** Safe. `lifecycle_coordinator_rebinds_the_same_port_after_stop` in
+`tests/test_lifecycle_limits.cpp` holds a live, registered worker session open across `stop()` in
+twelve consecutive cycles and would hang if the join moved back under the lock.
 
-So the wait-for graph contains a real edge: `stop()` holds `sessions_mutex` and waits for a session
-thread; that session thread waits for `sessions_mutex`. If `stop()` acquires the mutex before any one
-session thread reaches its erase, the coordinator hangs and cannot be stopped. The window between
-`session->close()` (`:715`, which wakes a blocked reader) and the mutex acquisition at `:719` is
-narrow - it contains only `accept_thread.join()` at `:717` - which is why a short-lived session often
-finishes its erase first and the hang does not reproduce on every run. It is a race, not a guarantee.
-
-**Why the existing tests do not rule it out.** `tests/test_lifecycle_limits.cpp:551-608`
-(`lifecycle_coordinator_rebinds_the_same_port_after_stop`) does exactly the risky thing: it opens a
-live, registered worker session (a raw protocol peer), asserts `session_count() == 1` and
-`registered_worker_count() == 1`, and then calls `coordinator.stop()` in twelve consecutive cycles.
-That test passing means the session thread won the race in those runs; it does not mean the race is
-absent. The same applies to `tests/test_protocol_adversarial.cpp`, which calls `stop()` with client
-sessions open, and to `tests/test_multiprocess.cpp:207`/`:297`, where the worker processes are
-usually already dead and their session threads already finished.
-
-**Verdict.** This item is **not proven safe**. The audit cannot certify it. The defect is a
-lock-across-join inversion and is recorded here as a finding rather than as an accepted design. A
-read-only audit cannot fix it (the fix is to release `sessions_mutex` before joining: copy the thread
-handles out, join them unlocked, then re-take the lock to clear the containers).
+---
 
 ## 5. joining workers while holding attempt/reservation locks
 
@@ -359,11 +331,11 @@ that latency.)
 
 **Mechanism.** `Scheduler::retry()` acquires, in order: `impl_->attempts.get` (one attempt shard,
 released inside the call); `impl_->policy_copy()` (shared policy lock, released);
-`impl_->find_plan` (`plans_mutex`, released); then `plan_internal`, which itself takes
-`policy_copy()`, the `registry_mutex` scope around hard eligibility, `plan_count()`
-(`plans_mutex`), and `store_plan()` (`plans_mutex`); and finally `impl_->retire_plan`
+`impl_->take_plan` (`plans_mutex`, released); then `plan_internal`, which itself takes
+`policy_copy()`, the `registry_mutex` scope around hard eligibility, and `store_new_plan()`
+(`plans_mutex`); and finally `impl_->retire_plan`
 (`plans_mutex`). Note that a failure report deliberately leaves the plan of record in place, so the
-`find_plan` step succeeds after a reported failure; if it did not, retry would return
+`take_plan` step succeeds after a reported failure; if it did not, retry would return
 `retry.plan_not_retained` without touching any other lock.
 
 `Scheduler::fallback()` acquires `policy_copy()`, then calls `plan_internal` once per candidate
@@ -379,7 +351,7 @@ particular that the attempt ledger (level 7) is touched *before* the registry (l
 - which would be a reverse-order violation if the two overlapped, but `attempts.get` returns before
 `plan_internal` is entered. Reverse *order* alone is not a deadlock; only nested reverse *acquisition*
 is, and there is none. The plans lock (level 3) is likewise only ever taken by itself, never while a
-registry, worker or ledger lock is held: `plan_count()` and `store_plan()` are outside the
+registry, worker or ledger lock is held: `store_new_plan()` is outside the
 `registry_mutex` scope, and `retire_plan` runs after `plan_internal` has returned.
 
 ## 10. snapshot rendering that re-enters state
@@ -425,14 +397,14 @@ live domains, compares them with no lock held, and stores the report in a bounde
 void close() {
   if (closed.exchange(true)) return;
   socket.shutdown_both();
-  socket.close();
 }
 ```
 (`src/dist/coordinator.cpp:33-40` and `:60-64`.)
 
 **Why it cannot deadlock.** The closing thread acquires no lock at all, so it can never be waiting on
-a lock that a writer holds; it only calls `shutdown_both()` and `close()` on the socket. A thread
-blocked in `send_all` under `write_mutex` is released by the socket shutdown/close or by the write
+a lock that a writer holds; it only calls `shutdown_both()` on the socket, whose handle is released
+with the session itself, after the last thread that could use it. A thread
+blocked in `send_all` under `write_mutex` is released by the socket shutdown or by the write
 completing or failing, and returns having released the mutex. The two directions are therefore
 independent: the closer never waits for the writer's lock, and the writer never waits for the closer's
 lock (it only observes `closed`). The same reasoning covers `OffloadCoordinator::stop()`, which sends
@@ -441,17 +413,16 @@ session list it iterates was taken under `sessions_mutex` and the lock released 
 worker side, the socket has exactly one user, the `run()` loop (`src/dist/worker.cpp:401-497`), which
 closes it at `:494` on the same thread that was blocked in `recv_exact`; there is no second thread to
 contend with. (The coordinator's join of session threads is governed by item 4, not by this
-mechanism - the join there is a `sessions_mutex` problem, not a socket-lock problem.)
+mechanism.)
 
 ---
 
 ## 12. Residual hazards and what this audit does not cover
 
-1. **Lock-across-join in `OffloadCoordinator::stop()` (item 4).** `src/dist/coordinator.cpp:718-725`
-   holds `sessions_mutex` while joining session threads whose epilogue needs `sessions_mutex`
-   (`:246`). This is the single unresolved hazard found by this audit. It is a race with a narrow
-   window, it is exercised by `tests/test_lifecycle_limits.cpp:551-608`, and it is recorded as a
-   limitation in `README.md`.
+1. **A peer that stops reading (item 11).** A send to it blocks under that session's `write_mutex`
+   until the peer reads or the session is closed. `stop()` does not wait for it: the farewell frame is
+   skipped when the session is being written to or cannot take it at once, and closing the session
+   releases the blocked sender.
 2. **Blocking, not deadlock, in the shutdown paths.** `Scheduler::shutdown()` calls
    `channel->shutdown()`, which joins the dispatch pool; a long-running backend execution therefore
    delays shutdown for as long as that execution takes. This is by design (the pool drains rather than
@@ -470,5 +441,6 @@ mechanism - the join there is a `sessions_mutex` problem, not a socket-lock prob
    channels both obey it).
 5. **The one lock-ordering statement to remember.** The header comment at the top of
    `src/core/scheduler.cpp` is the normative order. The audit found no nested acquisition that runs
-   against it; the only nested acquisition is `registry_mutex` -> `WorkerAuthority` /
-   `ReservationLedger` inside `plan_internal`'s eligibility loop, which is forward.
+   against it; the nested acquisitions are `registry_mutex` -> `WorkerAuthority` /
+   `ReservationLedger` inside `plan_internal`'s eligibility loop and `DomainRegistry` ->
+   `WorkerAuthority` inside `DomainRegistry::upsert`, both of which are forward.

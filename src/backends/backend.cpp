@@ -102,6 +102,8 @@ bool rle_decode(const std::vector<std::uint8_t>& input, std::vector<std::uint8_t
       count |= static_cast<std::uint32_t>(input[index + 1 + static_cast<std::size_t>(i)]) << (8 * i);
     }
     index += 5;
+    // The count comes from the payload: check it before anything is allocated for it.
+    if (count > kMaxResultPayloadBytes - out.size()) return false;
     if (flag == 1) {
       if (index >= input.size()) return false;
       out.insert(out.end(), count, input[index]);
@@ -114,7 +116,6 @@ bool rle_decode(const std::vector<std::uint8_t>& input, std::vector<std::uint8_t
     } else {
       return false;
     }
-    if (out.size() > kMaxResultPayloadBytes) return false;
   }
   return true;
 }

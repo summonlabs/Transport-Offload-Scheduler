@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -25,6 +27,7 @@ struct OffloadCoordinator::Impl {
     TcpSocket socket;
     mutable std::mutex write_mutex;
     std::atomic<bool> closed{false};
+    bool dismissed{false};  ///< used only by the thread that serves the session
     SessionView view;
     std::map<std::uint64_t, ExecutionDomainId> domains;  ///< guarded by owner->sessions_mutex
     std::atomic<std::uint64_t> frames_in{0};
@@ -57,10 +60,32 @@ struct OffloadCoordinator::Impl {
       (void)ignored;
     }
 
+    /// End the connection. Another thread may be inside a receive or send on this socket,
+    /// so the handle is only shut down here (which wakes that thread) and is released with
+    /// the session itself. Released earlier, its number could already name a new socket.
     void close() {
       if (closed.exchange(true)) return;
       socket.shutdown_both();
-      socket.close();
+    }
+    /// End the conversation after a final answer. Only the sending direction ends here, so
+    /// that the peer gets the answer; release() lets it go afterwards.
+    void dismiss() {
+      std::lock_guard<std::mutex> lock(write_mutex);
+      if (closed.exchange(true)) return;
+      dismissed = true;
+      socket.finish_sending();
+    }
+    /// Called by the last thread that uses the session.
+    void release() noexcept {
+      if (dismissed) socket.drain(1000);
+    }
+    /// Tell the peer goodbye without ever waiting for it: a peer that stopped reading
+    /// must not be able to hold up stop().
+    void farewell(const std::vector<std::uint8_t>& frame) {
+      std::unique_lock<std::mutex> lock(write_mutex, std::try_to_lock);
+      if (!lock.owns_lock() || closed.load() || !socket.writable()) return;
+      const Status ignored = socket.send_all(frame.data(), frame.size());
+      (void)ignored;
     }
   };
 
@@ -94,7 +119,8 @@ struct OffloadCoordinator::Impl {
     [[nodiscard]] std::string_view name() const noexcept override { return "tcp.worker"; }
 
     [[nodiscard]] Status send(const DispatchEnvelope& envelope) override {
-      std::shared_ptr<Session> session = owner_->session_for_domain(envelope.domain);
+      std::shared_ptr<Session> session =
+          owner_->session_for_domain(envelope.domain, envelope.worker_boot);
       if (!session) {
         return Status::failure("channel.no_worker",
                                "no live worker session owns domain " +
@@ -111,7 +137,8 @@ struct OffloadCoordinator::Impl {
     }
 
     bool request_cancel(const CancelEnvelope& envelope) override {
-      std::shared_ptr<Session> session = owner_->session_for_domain(envelope.domain);
+      std::shared_ptr<Session> session =
+          owner_->session_for_domain(envelope.domain, envelope.worker_boot);
       if (!session) return false;
       CancelRequestMessage message;
       message.envelope = envelope;
@@ -125,12 +152,15 @@ struct OffloadCoordinator::Impl {
     Impl* owner_;
   };
 
-  [[nodiscard]] std::shared_ptr<Session> session_for_domain(ExecutionDomainId domain) {
+  /// The session of exactly the incarnation an envelope is bound to. A domain can have
+  /// moved to another worker while the previous owner is still connected.
+  [[nodiscard]] std::shared_ptr<Session> session_for_domain(ExecutionDomainId domain,
+                                                            WorkerBootId boot) {
     std::lock_guard<std::mutex> lock(sessions_mutex);
     for (const auto& entry : sessions) {
       const std::shared_ptr<Session>& session = entry.second;
       if (!session->closed.load() && session->view.registered &&
-          session->view.role == PeerRole::kWorker &&
+          session->view.role == PeerRole::kWorker && session->view.boot == boot &&
           session->domains.count(domain.value()) != 0U) {
         return session;
       }
@@ -169,8 +199,27 @@ struct OffloadCoordinator::Impl {
     return Status::success();
   }
 
+  /// Whether an attempt report may be acted on: it must come from the registered
+  /// incarnation the attempt was dispatched to, and answer that very dispatch.
+  [[nodiscard]] Status validate_attempt_report(const Session& session, ExecutionAttemptId id,
+                                               DispatchId dispatch) {
+    if (session.view.role != PeerRole::kWorker || !session.view.registered) {
+      return Status::failure("session.not_registered");
+    }
+    ExecutionAttempt attempt;
+    if (!scheduler.attempts().get(id, attempt)) {
+      return Status::failure("attempt.not_found");
+    }
+    if (attempt.worker_boot != session.view.boot || attempt.dispatch != dispatch) {
+      return Status::failure("session.attempt_not_owned",
+                             "the attempt was not dispatched to this incarnation");
+    }
+    return Status::success();
+  }
+
   void accept_loop();
   void session_loop(std::shared_ptr<Session> session);
+  void serve_frames(Session& session);
   void handle_frame(Session& session, const Frame& frame);
   void on_session_closed(const std::shared_ptr<Session>& session);
 };
@@ -182,6 +231,10 @@ void OffloadCoordinator::Impl::accept_loop() {
       if (stopping.load()) return;
       if (accepted.status.code == "net.listener_closed") return;
       log_write(LogLevel::kWarn, "coordinator", "accept failed: " + accepted.status.code);
+      // The error can persist (no handles left, for example). Without a pause the loop
+      // would occupy a processor and flood the log until it clears; stop() ends the pause.
+      std::unique_lock<std::mutex> lock(stop_mutex);
+      stop_cv.wait_for(lock, std::chrono::milliseconds(50), [this] { return stopping.load(); });
       continue;
     }
     if (stopping.load()) {
@@ -200,6 +253,7 @@ void OffloadCoordinator::Impl::accept_loop() {
     session->view.peer = session->socket.peer_text();
 
     bool admitted = false;
+    std::string refusal = "coordinator.session_limit";
     {
       std::lock_guard<std::mutex> lock(sessions_mutex);
       // Threads of finished sessions are joined and dropped here, so the coordinator
@@ -221,51 +275,71 @@ void OffloadCoordinator::Impl::accept_loop() {
         // The thread holds its own reference for its whole lifetime, so the session
         // outlives its registry entry without anybody joining it from inside itself.
         auto finished = std::make_shared<std::atomic<bool>>(false);
-        session_threads.push_back(SessionThread{std::thread([this, session, finished] {
-                                                  session_loop(session);
-                                                  finished->store(true);
-                                                }),
-                                                finished});
-        admitted = true;
+        try {
+          session_threads.reserve(session_threads.size() + 1);
+          session_threads.push_back(SessionThread{std::thread([this, session, finished] {
+                                                    session_loop(session);
+                                                    finished->store(true);
+                                                  }),
+                                                  finished});
+          admitted = true;
+        } catch (const std::exception&) {
+          // No thread for this session: refuse it instead of ending the process.
+          sessions.erase(session->id);
+          refusal = "coordinator.no_session_thread";
+        }
       }
     }
     if (!admitted) {
-      session->emit_error("coordinator.session_limit", "too many sessions");
-      session->close();
+      session->emit_error(refusal, "the coordinator cannot serve another session");
+      session->dismiss();
+      session->release();
     }
   }
 }
 
 void OffloadCoordinator::Impl::session_loop(std::shared_ptr<Session> session) {
+  try {
+    serve_frames(*session);
+  } catch (const std::exception& error) {
+    // Out of memory, most likely. It ends this session, not the coordinator.
+    log_write(LogLevel::kError, "coordinator", std::string("session failed: ") + error.what());
+  }
+  on_session_closed(session);
+  session->release();
+}
+
+void OffloadCoordinator::Impl::serve_frames(Session& session) {
   std::vector<std::uint8_t> header(kFrameHeaderBytes);
   std::vector<std::uint8_t> buffer;
-  while (!stopping.load() && !session->closed.load()) {
-    const Status read_header = session->socket.recv_exact(header.data(), kFrameHeaderBytes);
+  while (!stopping.load() && !session.closed.load()) {
+    const Status read_header = session.socket.recv_exact(header.data(), kFrameHeaderBytes);
     if (!read_header) break;
     FrameHeader parsed;
     const DecodeError error =
-        decode_header(header.data(), header.size(), session->max_frame, parsed);
+        decode_header(header.data(), header.size(), session.max_frame, parsed);
     if (error != DecodeError::kOk) {
-      session->emit_error(std::string("protocol.") + std::string(to_string(error)),
+      session.emit_error(std::string("protocol.") + std::string(to_string(error)),
                           "frame header rejected");
+      session.dismiss();
       break;
     }
     buffer.assign(kFrameHeaderBytes + parsed.length, 0);
     std::copy(header.begin(), header.end(), buffer.begin());
     if (parsed.length > 0) {
       const Status read_body =
-          session->socket.recv_exact(buffer.data() + kFrameHeaderBytes, parsed.length);
+          session.socket.recv_exact(buffer.data() + kFrameHeaderBytes, parsed.length);
       if (!read_body) break;
     }
-    auto frame = decode_frame(buffer.data(), buffer.size(), session->max_frame);
+    auto frame = decode_frame(buffer.data(), buffer.size(), session.max_frame);
     if (!frame.ok()) {
-      session->emit_error(frame.status.code, "frame rejected");
+      session.emit_error(frame.status.code, "frame rejected");
+      session.dismiss();
       break;
     }
-    session->frames_in.fetch_add(1, std::memory_order_relaxed);
-    handle_frame(*session, frame.value);
+    session.frames_in.fetch_add(1, std::memory_order_relaxed);
+    handle_frame(session, frame.value);
   }
-  on_session_closed(session);
 }
 
 void OffloadCoordinator::Impl::on_session_closed(const std::shared_ptr<Session>& session) {
@@ -291,11 +365,22 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
       HelloMessage hello;
       if (!decode(frame.payload, hello)) {
         session.emit_error("protocol.malformed_hello", "hello payload rejected");
-        session.close();
+        session.dismiss();
         return;
       }
       HelloAckMessage ack;
       ack.epoch = scheduler.coordinator_epoch();
+      if (session.view.registered &&
+          (session.view.role != PeerRole::kWorker || hello.role != PeerRole::kWorker ||
+           session.view.worker != hello.worker || session.view.boot != hello.boot)) {
+        // One session is one identity. Taking another one here would leave the first
+        // incarnation, its domains and its attempts without anybody to fence them.
+        ack.accepted = false;
+        ack.code = "session.already_registered";
+        session.emit(MessageType::kHelloAck, encode(ack));
+        session.dismiss();
+        return;
+      }
       if (hello.role == PeerRole::kWorker) {
         const Status registered =
             scheduler.register_worker_boot(hello.worker, hello.boot, hello.name);
@@ -304,14 +389,17 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
           ack.code = registered.code;
           ack.detail = registered.message;
           session.emit(MessageType::kHelloAck, encode(ack));
-          session.close();
+          session.dismiss();
           return;
         }
-        session.view.role = PeerRole::kWorker;
-        session.view.name = hello.name;
-        session.view.worker = hello.worker;
-        session.view.boot = hello.boot;
-        session.view.registered = true;
+        {
+          std::lock_guard<std::mutex> lock(sessions_mutex);
+          session.view.role = PeerRole::kWorker;
+          session.view.name = hello.name;
+          session.view.worker = hello.worker;
+          session.view.boot = hello.boot;
+          session.view.registered = true;
+        }
         ack.accepted = true;
         ack.code = "ok";
         session.emit(MessageType::kHelloAck, encode(ack));
@@ -319,9 +407,12 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
                   "worker " + hello.name + " registered boot " + format_id(hello.boot.value()));
         return;
       }
-      session.view.role = hello.role;
-      session.view.name = hello.name;
-      session.view.registered = true;
+      {
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        session.view.role = hello.role;
+        session.view.name = hello.name;
+        session.view.registered = true;
+      }
       ack.accepted = true;
       ack.code = "ok";
       session.emit(MessageType::kHelloAck, encode(ack));
@@ -366,7 +457,13 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
                            "this session does not own the domain it published capability for");
         return;
       }
-      const Status published = scheduler.publish_capability(message.capability);
+      // The claim is this session's, whatever incarnation the frame names.
+      if (!message.capability.publisher.valid()) message.capability.publisher = session.view.boot;
+      const Status published =
+          message.capability.publisher == session.view.boot
+              ? scheduler.publish_capability(message.capability)
+              : Status::failure("session.identity_mismatch",
+                                "capability names another worker incarnation");
       if (!published) session.emit_error(published.code, published.message);
       return;
     }
@@ -381,7 +478,8 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
                            "this session does not own the domain it published load for");
         return;
       }
-      const Status published = scheduler.publish_load(message.domain, message.load);
+      const Status published =
+          scheduler.publish_load(message.domain, message.load, session.view.boot);
       if (!published) session.emit_error(published.code, published.message);
       return;
     }
@@ -394,13 +492,13 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
       const Status identity = validate_worker_identity(session, message.worker, message.boot);
       if (!identity) {
         session.emit_error(identity.code, identity.message);
-        session.close();
+        session.dismiss();
         return;
       }
       if (message.epoch != scheduler.coordinator_epoch()) {
         session.emit_error("coordinator.stale_epoch",
                            "heartbeat epoch does not match the current coordinator epoch");
-        session.close();
+        session.dismiss();
         return;
       }
       return;
@@ -446,6 +544,11 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
       }
       if (message.epoch != scheduler.coordinator_epoch()) {
         session.emit_error("coordinator.stale_epoch", "failure report carries a stale epoch");
+        return;
+      }
+      const Status owned = validate_attempt_report(session, message.attempt, message.dispatch);
+      if (!owned) {
+        session.emit_error(owned.code, owned.message);
         return;
       }
       const Status reported =
@@ -495,6 +598,16 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
         response.code = planned.status.ok ? "planned" : planned.status.code;
         response.detail = planned.status.message;
         response.explanation_json = render_explanation_json(planned.explanation);
+        if (planned.planned) {
+          // The protocol has no message that dispatches or cancels a plan, so nobody could
+          // ever use or free this one: it answers the question and does not stay pending.
+          const CancellationResult dropped = scheduler.cancel(planned.plan.attempt);
+          (void)dropped;
+        }
+      }
+      if (response.explanation_json.size() > session.max_frame / 2) {
+        // The decision has been made and must be reported; only its explanation does not fit.
+        response.explanation_json = "{\"omitted\":\"the explanation exceeds the frame bound\"}";
       }
       session.emit(MessageType::kSubmitResponse, encode(response));
       return;
@@ -573,7 +686,15 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
           break;
         }
       }
-      session.emit(MessageType::kQueryResponse, encode(response));
+      std::vector<std::uint8_t> answer = encode(response);
+      if (answer.size() > session.max_frame - kFrameHeaderBytes) {
+        // Without an answer the client would wait for one for ever.
+        QueryResponseMessage refused;
+        refused.ok = false;
+        refused.code = "query.response_too_large";
+        answer = encode(refused);
+      }
+      session.emit(MessageType::kQueryResponse, answer);
       return;
     }
     case MessageType::kAdminRequest: {
@@ -614,6 +735,11 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
           break;
         }
         case AdminAction::kSetOffloadRequirement: {
+          if (message.value > static_cast<std::uint64_t>(OffloadRequirement::kHostRequired)) {
+            response.ok = false;
+            response.code = "admin.unknown_offload_requirement";
+            break;
+          }
           SchedulerPolicy policy = scheduler.policy();
           policy.offload_requirement = static_cast<OffloadRequirement>(message.value);
           const Status applied = scheduler.set_policy(std::move(policy));
@@ -630,7 +756,13 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
           break;
         }
       }
-      session.emit(MessageType::kAdminResponse, encode(response));
+      std::vector<std::uint8_t> answer = encode(response);
+      if (answer.size() > session.max_frame - kFrameHeaderBytes) {
+        response.body.clear();
+        response.detail = "the report exceeds the frame bound";
+        answer = encode(response);
+      }
+      session.emit(MessageType::kAdminResponse, answer);
       if (stop_after_reply) request_stop();
       return;
     }
@@ -651,6 +783,11 @@ void OffloadCoordinator::Impl::handle_frame(Session& session, const Frame& frame
       if (!decode(frame.payload, message)) {
         session.emit_error("protocol.malformed_dispatch_rejection",
                            "dispatch rejection rejected");
+        return;
+      }
+      const Status owned = validate_attempt_report(session, message.attempt, message.dispatch);
+      if (!owned) {
+        if (owned.code != "attempt.not_found") session.emit_error(owned.code, owned.message);
         return;
       }
       const Status reported =
@@ -706,13 +843,19 @@ std::shared_ptr<IDispatchChannel> OffloadCoordinator::channel() const { return i
 Status OffloadCoordinator::start() {
   if (impl_->running.load()) return Status::failure("coordinator.already_running");
   impl_->stopping.store(false);
-  const Status started = impl_->scheduler.start();
-  if (!started) return started;
+  {
+    std::lock_guard<std::mutex> lock(impl_->stop_mutex);
+    impl_->stop_signalled = false;
+  }
+  // The port is taken before the scheduler touches the durable state. A second coordinator
+  // that is refused the port must not have recovered, advanced and rewritten the state the
+  // first one is working with.
   const Status listening = impl_->listener.listen_on(impl_->config.bind_host, impl_->config.port);
-  if (!listening) {
-    const Status stopped = impl_->scheduler.shutdown();
-    (void)stopped;
-    return listening;
+  if (!listening) return listening;
+  const Status started = impl_->scheduler.start();
+  if (!started) {
+    impl_->listener.close();
+    return started;
   }
   impl_->scheduler.set_dispatch_channel(impl_->channel);
   impl_->accept_thread = std::thread([this] { impl_->accept_loop(); });
@@ -725,32 +868,45 @@ Status OffloadCoordinator::start() {
 
 Status OffloadCoordinator::stop() {
   if (!impl_->running.load()) return Status::success();
-  impl_->stopping.store(true);
-  // Wake a pending accept() by connecting to it rather than relying on closesocket()
-  // to cancel a blocking accept on another thread. The accept loop sees the stopping
-  // flag and closes the probe connection without creating a session.
   {
-    auto wake = connect_tcp(impl_->config.bind_host, port());
-    if (wake.ok()) wake.value.close();
+    std::lock_guard<std::mutex> lock(impl_->stop_mutex);
+    impl_->stopping.store(true);
   }
-  impl_->listener.close();
-
-  std::vector<std::shared_ptr<Impl::Session>> open;
+  impl_->stop_cv.notify_all();
+  // Wake a pending accept() by connecting to it rather than relying on closing the
+  // listener under it. The accept loop sees the stopping flag and closes the probe
+  // connection without creating a session. A wildcard address cannot be connected to.
   {
-    std::lock_guard<std::mutex> lock(impl_->sessions_mutex);
-    for (const auto& entry : impl_->sessions) open.push_back(entry.second);
-  }
-  for (const std::shared_ptr<Impl::Session>& session : open) {
-    if (session->view.role == PeerRole::kWorker && session->view.registered) {
-      ShutdownRequestMessage goodbye;
-      goodbye.reason = "coordinator shutting down";
-      const Status sent = session->send_frame(MessageType::kShutdownRequest, encode(goodbye));
-      (void)sent;
+    const std::string& bound = impl_->config.bind_host;
+    auto wake = connect_tcp(bound.empty() || bound == "0.0.0.0" ? "127.0.0.1" : bound, port());
+    if (wake.ok()) {
+      wake.value.close();
+    } else {
+      impl_->listener.interrupt();
     }
-    session->close();
   }
   if (impl_->accept_thread.joinable()) impl_->accept_thread.join();
-
+  impl_->listener.close();
+  // No session can be added any more.
+  std::vector<std::shared_ptr<Impl::Session>> open;
+  std::vector<std::shared_ptr<Impl::Session>> workers;
+  {
+    std::lock_guard<std::mutex> lock(impl_->sessions_mutex);
+    for (const auto& entry : impl_->sessions) {
+      open.push_back(entry.second);
+      if (entry.second->view.role == PeerRole::kWorker && entry.second->view.registered) {
+        workers.push_back(entry.second);
+      }
+    }
+  }
+  ShutdownRequestMessage goodbye;
+  goodbye.reason = "coordinator shutting down";
+  const auto farewell = encode_frame(MessageType::kShutdownRequest, encode(goodbye),
+                                     impl_->config.max_frame_bytes);
+  for (const std::shared_ptr<Impl::Session>& session : workers) {
+    if (farewell.ok()) session->farewell(farewell.value);
+  }
+  for (const std::shared_ptr<Impl::Session>& session : open) session->close();
   // Threads are joined with no coordinator lock held: a session's epilogue takes the
   // session registry lock to erase itself, so joining under that lock would be a
   // wait-for cycle. The thread handles are moved out first.

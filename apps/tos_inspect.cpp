@@ -244,20 +244,12 @@ void print_explanation(const DecisionExplanation& explanation,
 // Remote coordinator session
 // ---------------------------------------------------------------------------
 
-/// CoordinatorClient::connect_and_hello() writes the hello frame twice and reads one
-/// acknowledgement, so a session starts exactly one frame behind: the frame read by
-/// the next exchange answers the previous request. This session detects that once and
-/// then pairs every request with its own answer by sending a read-only version probe
-/// whose response - the answer to the real request - is the frame that is read and
-/// returned. A mutation is therefore sent exactly once and never replayed.
 struct RemoteSession {
   RemoteSession(std::string host, std::uint16_t port)
       : client(tos::dist::ClientConfig{std::move(host), port, "tos_inspect",
                                        tos::dist::kMaxFrameBytes, 4}) {}
 
   tos::dist::CoordinatorClient client;
-  bool lag_checked{false};
-  bool lagged{false};
 };
 
 std::string frame_type_text(tos::dist::MessageType type) {
@@ -272,42 +264,23 @@ Status open_remote(RemoteSession& session) {
   return Status::success();
 }
 
+/// One request, one answer. An error frame is the coordinator's answer to this request.
 Checked<tos::dist::Frame> exchange_request(RemoteSession& session, tos::dist::MessageType type,
                                            const std::vector<std::uint8_t>& payload,
                                            tos::dist::MessageType expected) {
-  auto first = session.client.exchange(type, payload);
-  if (!first.ok()) {
-    return Checked<tos::dist::Frame>::bad(first.status.code, first.status.message);
-  }
-  if (!session.lag_checked) {
-    session.lag_checked = true;
-    session.lagged = first.value.type != expected;
-  }
-  if (!session.lagged) {
-    if (first.value.type != expected) {
-      return Checked<tos::dist::Frame>::bad(
-          "inspect.unexpected_frame",
-          "expected frame type " + frame_type_text(expected) + ", received " +
-              frame_type_text(first.value.type));
-    }
-    return first;
-  }
-  // The lagged frame answered the previous request. A read-only version probe is sent
-  // so that the next frame read is the answer to this request.
-  tos::dist::QueryRequestMessage probe;
-  probe.kind = tos::dist::QueryKind::kVersion;
-  auto answer = session.client.exchange(tos::dist::MessageType::kQueryRequest,
-                                        tos::dist::encode(probe));
+  auto answer = session.client.exchange(type, payload);
   if (!answer.ok()) {
     return Checked<tos::dist::Frame>::bad(answer.status.code, answer.status.message);
   }
-  if (answer.value.type != expected) {
-    return Checked<tos::dist::Frame>::bad(
-        "inspect.unexpected_frame",
-        "expected frame type " + frame_type_text(expected) + ", received " +
-            frame_type_text(answer.value.type));
+  if (answer.value.type == expected) return answer;
+  tos::dist::ErrorMessage error;
+  if (answer.value.type == tos::dist::MessageType::kError &&
+      tos::dist::decode(answer.value.payload, error)) {
+    return Checked<tos::dist::Frame>::bad(error.code, error.detail);
   }
-  return answer;
+  return Checked<tos::dist::Frame>::bad(
+      "inspect.unexpected_frame", "expected frame type " + frame_type_text(expected) +
+                                      ", received " + frame_type_text(answer.value.type));
 }
 
 Checked<tos::dist::QueryResponseMessage> remote_query(RemoteSession& session,
@@ -748,6 +721,7 @@ int main(int argc, char** argv) {
     print_usage();
     return arguments.positional.empty() && !arguments.has("help") ? 2 : 0;
   }
+  if (!arguments.only_known({"host", "port", "reason"})) return 2;
   const std::string command = arguments.positional[0];
   // The two paths are disjoint: an administrative command never runs through the
   // read-only dispatcher and vice versa.

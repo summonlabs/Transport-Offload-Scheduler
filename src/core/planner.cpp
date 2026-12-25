@@ -2,6 +2,7 @@
 #include "tos/core/planner.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
 
 namespace tos {
@@ -72,20 +73,59 @@ std::int32_t clamp_factor(std::int64_t value) noexcept {
   return static_cast<std::int32_t>(value);
 }
 
+constexpr std::uint64_t kMaxUnits = std::numeric_limits<std::uint64_t>::max();
+
+std::uint64_t saturating_add(std::uint64_t a, std::uint64_t b) noexcept {
+  return a > kMaxUnits - b ? kMaxUnits : a + b;
+}
+
+std::uint64_t saturating_multiply(std::uint64_t a, std::uint64_t b) noexcept {
+  return b != 0 && a > kMaxUnits / b ? kMaxUnits : a * b;
+}
+
+/// part / whole on the factor scale for part <= whole, without wrapping for large values.
+std::int64_t scaled_ratio(std::uint64_t part, std::uint64_t whole) noexcept {
+  constexpr auto kScale = static_cast<std::uint64_t>(kFactorScale);
+  if (part <= kMaxUnits / kScale) return static_cast<std::int64_t>((part * kScale) / whole);
+  return static_cast<std::int64_t>(std::min(kScale, part / (whole / kScale)));
+}
+
 }  // namespace
 
 std::int32_t normalize_lower_is_better(std::uint64_t value, std::uint64_t worst) noexcept {
   if (worst == 0) return kFactorScale;
-  const std::uint64_t bounded = std::min(value, worst);
   return clamp_factor(static_cast<std::int64_t>(kFactorScale) -
-                      static_cast<std::int64_t>((bounded * static_cast<std::uint64_t>(kFactorScale)) / worst));
+                      scaled_ratio(std::min(value, worst), worst));
 }
 
 std::int32_t normalize_higher_is_better(std::uint64_t value, std::uint64_t best) noexcept {
   if (best == 0) return 0;
-  const std::uint64_t bounded = std::min(value, best);
-  return clamp_factor(static_cast<std::int64_t>(
-      (bounded * static_cast<std::uint64_t>(kFactorScale)) / best));
+  return clamp_factor(scaled_ratio(std::min(value, best), best));
+}
+
+std::uint64_t CostEstimate::total() const noexcept {
+  return saturating_add(setup_units, transfer_units);
+}
+
+CostEstimate estimate_cost(ExecutionDomainType type, const OperationRequest& request,
+                           const SchedulerPolicy& policy) noexcept {
+  const auto index = static_cast<std::size_t>(type);
+  CostEstimate cost;
+  cost.setup_units = policy.type_setup_cost_units[index];
+  std::uint64_t per_byte_micro = policy.type_per_byte_cost_micro_units[index];
+  std::uint64_t transfer_bytes = request.payload.size_bytes;
+  if (request.economics.has_value()) {
+    cost.setup_units = saturating_add(cost.setup_units, request.economics->setup_cost_units);
+    per_byte_micro = saturating_add(per_byte_micro, request.economics->per_byte_cost_micro_units);
+    if (request.economics->estimated_transfer_bytes != 0) {
+      transfer_bytes = request.economics->estimated_transfer_bytes;
+    }
+  }
+  if (request.payload.source_memory == native_memory(type)) transfer_bytes = 0;
+  cost.transfer_units =
+      saturating_add(saturating_multiply(transfer_bytes / 1000000ULL, per_byte_micro),
+                     saturating_multiply(transfer_bytes % 1000000ULL, per_byte_micro) / 1000000ULL);
+  return cost;
 }
 
 FactorVector compute_factors(const FactorInputs& inputs) {
@@ -94,25 +134,16 @@ FactorVector compute_factors(const FactorInputs& inputs) {
   const CapabilitySet& capability = *inputs.capability;
   const OperationRequest& request = *inputs.request;
   const SchedulerPolicy& policy = *inputs.policy;
-  const auto index = static_cast<std::size_t>(domain.type);
   const MemoryDomain native = native_memory(domain.type);
-  const std::uint64_t payload_bytes = request.payload.size_bytes;
 
   const bool source_native = request.payload.source_memory == native;
   const bool destination_native = request.payload.destination_memory == native;
   const std::uint32_t copies =
       (source_native ? 0U : 1U) + (destination_native ? 0U : 1U);
 
-  const std::uint64_t setup_cost_units =
-      policy.type_setup_cost_units[index] +
-      (request.economics.has_value() ? request.economics->setup_cost_units : 0ULL);
-  const std::uint64_t per_byte_micro =
-      policy.type_per_byte_cost_micro_units[index] +
-      (request.economics.has_value() ? request.economics->per_byte_cost_micro_units : 0ULL);
-  const std::uint64_t transfer_bytes = source_native ? 0ULL : payload_bytes;
-  const std::uint64_t transfer_cost_units =
-      (transfer_bytes / 1000000ULL) * per_byte_micro +
-      ((transfer_bytes % 1000000ULL) * per_byte_micro) / 1000000ULL;
+  const CostEstimate cost = estimate_cost(domain.type, request, policy);
+  const std::uint64_t setup_cost_units = cost.setup_units;
+  const std::uint64_t transfer_cost_units = cost.transfer_units;
 
   factors[static_cast<std::size_t>(RankingFactor::kDataLocality)] =
       source_native ? kFactorScale : locality_score(domain.locality.class_to_payload);
@@ -159,7 +190,7 @@ FactorVector compute_factors(const FactorInputs& inputs) {
       clamp_factor(kFactorScale - static_cast<std::int64_t>(copies) * 400000);
   factors[static_cast<std::size_t>(RankingFactor::kTransferCost)] =
       normalize_lower_is_better(transfer_cost_units,
-                                std::max<std::uint64_t>(1, transfer_cost_units + setup_cost_units));
+                                std::max<std::uint64_t>(1, cost.total()));
   factors[static_cast<std::size_t>(RankingFactor::kSetupCost)] =
       normalize_lower_is_better(setup_cost_units,
                                 std::max<std::uint64_t>(1, inputs.total_setup_cost_units));
@@ -186,9 +217,8 @@ FactorVector compute_factors(const FactorInputs& inputs) {
   if (latency_ns == 0) {
     factors[static_cast<std::size_t>(RankingFactor::kCompletionLatency)] = 600000;
   } else if (request.latency_slo_ns.has_value() && request.latency_slo_ns.value() > 0) {
-    const std::uint64_t slo = request.latency_slo_ns.value();
-    factors[static_cast<std::size_t>(RankingFactor::kCompletionLatency)] = static_cast<std::int32_t>(
-        std::min<std::uint64_t>(kFactorScale, (slo * static_cast<std::uint64_t>(kFactorScale)) / latency_ns));
+    factors[static_cast<std::size_t>(RankingFactor::kCompletionLatency)] =
+        normalize_higher_is_better(request.latency_slo_ns.value(), latency_ns);
   } else {
     constexpr std::uint64_t kTenMilliseconds = 10ULL * 1000ULL * 1000ULL;
     const std::uint64_t bounded = std::min(latency_ns, kTenMilliseconds);

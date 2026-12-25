@@ -61,11 +61,16 @@ class DomainRegistry {
 
   /// Register or replace a domain. A replacement advances the domain generation;
   /// a regressed generation is rejected (persisted state must not become current).
+  /// When an authority is given, a record published by a fenced incarnation is refused
+  /// under the registry lock, so a superseded worker cannot take a domain back.
   [[nodiscard]] Checked<DomainUpdateResult> upsert(const ExecutionDomainRecord& record,
-                                                   bool allow_generation_regression = false);
+                                                   bool allow_generation_regression = false,
+                                                   const WorkerAuthority* authority = nullptr);
 
   [[nodiscard]] Status publish_capability(const CapabilityRecord& capability);
-  [[nodiscard]] Status publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load);
+  /// A named publisher must be the incarnation that owns the domain.
+  [[nodiscard]] Status publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load,
+                                    WorkerBootId publisher = {});
   [[nodiscard]] Status publish_locality(ExecutionDomainId domain, const DomainLocality& locality);
   [[nodiscard]] Status publish_topology(ExecutionDomainId domain, const DomainTopology& topology);
   [[nodiscard]] Status publish_compatibility(ExecutionDomainId domain,

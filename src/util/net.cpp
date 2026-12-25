@@ -2,6 +2,8 @@
 #include "tos/util/net.hpp"
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 
@@ -16,6 +18,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -59,6 +62,22 @@ bool would_block() noexcept {
   return errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
 }
+
+/// A call that a signal interrupted did not fail and is made again.
+bool interrupted() noexcept {
+#ifdef _WIN32
+  return false;
+#else
+  return errno == EINTR;
+#endif
+}
+
+/// A peer that is gone is an error of this call, not a signal that ends the process.
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 std::string last_socket_error() {
 #ifdef _WIN32
@@ -122,10 +141,48 @@ void TcpSocket::close() noexcept {
 void TcpSocket::shutdown_both() noexcept {
   if (valid()) {
 #ifdef _WIN32
+    // On Windows shutdown() only fails later receives; one that is already waiting has to
+    // be cancelled. In this order no receive can slip in between the two.
     ::shutdown(to_native(handle_), SD_BOTH);
+    ::CancelIoEx(reinterpret_cast<HANDLE>(to_native(handle_)), nullptr);
 #else
     ::shutdown(to_native(handle_), SHUT_RDWR);
 #endif
+  }
+}
+
+void TcpSocket::finish_sending() noexcept {
+  if (!valid()) return;
+#ifdef _WIN32
+  ::shutdown(to_native(handle_), SD_SEND);
+#else
+  ::shutdown(to_native(handle_), SHUT_WR);
+#endif
+}
+
+void TcpSocket::drain(int milliseconds) noexcept {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+  char dropped[4096];
+  while (valid()) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0) return;
+#ifdef _WIN32
+    WSAPOLLFD entry{};
+    entry.fd = to_native(handle_);
+    entry.events = POLLRDNORM;
+    const int ready = ::WSAPoll(&entry, 1, static_cast<int>(left));
+#else
+    pollfd entry{};
+    entry.fd = to_native(handle_);
+    entry.events = POLLIN;
+    const int ready = ::poll(&entry, 1, static_cast<int>(left));
+    if (ready < 0 && interrupted()) continue;
+#endif
+    if (ready <= 0) return;
+    const Checked<std::size_t> read = recv_some(dropped, sizeof(dropped));
+    if (!read.ok() || read.value == 0) return;
   }
 }
 
@@ -135,7 +192,14 @@ Status TcpSocket::send_all(const void* data, std::size_t length) noexcept {
   std::size_t sent = 0;
   while (sent < length) {
     const std::size_t chunk = length - sent > 1U << 20 ? 1U << 20 : length - sent;
-    const int result = ::send(to_native(handle_), bytes + sent, static_cast<int>(chunk), 0);
+    const auto result = ::send(to_native(handle_), bytes + sent,
+#ifdef _WIN32
+                               static_cast<int>(chunk),
+#else
+                               chunk,
+#endif
+                               kSendFlags);
+    if (result < 0 && interrupted()) continue;
     if (result <= 0) return Status::failure("net.send_failed", last_socket_error());
     sent += static_cast<std::size_t>(result);
   }
@@ -144,8 +208,16 @@ Status TcpSocket::send_all(const void* data, std::size_t length) noexcept {
 
 Checked<std::size_t> TcpSocket::recv_some(void* buffer, std::size_t capacity) noexcept {
   if (!valid()) return Checked<std::size_t>::bad("net.invalid_socket");
-  const int result = ::recv(to_native(handle_), static_cast<char*>(buffer),
-                            static_cast<int>(capacity), 0);
+  int result = 0;
+  do {
+    result = static_cast<int>(::recv(to_native(handle_), static_cast<char*>(buffer),
+#ifdef _WIN32
+                                     static_cast<int>(capacity),
+#else
+                                     capacity,
+#endif
+                                     0));
+  } while (result < 0 && interrupted());
   if (result < 0) {
     if (would_block()) return Checked<std::size_t>::bad("net.would_block");
     return Checked<std::size_t>::bad("net.recv_failed", last_socket_error());
@@ -157,16 +229,36 @@ Status TcpSocket::recv_exact(void* buffer, std::size_t length) noexcept {
   auto* bytes = static_cast<char*>(buffer);
   std::size_t received = 0;
   while (received < length) {
-    const int result = ::recv(to_native(handle_), bytes + received,
-                              static_cast<int>(length - received), 0);
+    const int result = static_cast<int>(::recv(to_native(handle_), bytes + received,
+#ifdef _WIN32
+                                               static_cast<int>(length - received),
+#else
+                                               length - received,
+#endif
+                                               0));
     if (result == 0) return Status::failure("net.closed");
     if (result < 0) {
-      if (would_block()) continue;
+      if (would_block() || interrupted()) continue;
       return Status::failure("net.recv_failed", last_socket_error());
     }
     received += static_cast<std::size_t>(result);
   }
   return Status::success();
+}
+
+bool TcpSocket::writable() const noexcept {
+  if (!valid()) return false;
+#ifdef _WIN32
+  WSAPOLLFD entry{};
+  entry.fd = to_native(handle_);
+  entry.events = POLLWRNORM;
+  return ::WSAPoll(&entry, 1, 0) > 0 && (entry.revents & POLLWRNORM) != 0;
+#else
+  pollfd entry{};
+  entry.fd = to_native(handle_);
+  entry.events = POLLOUT;
+  return ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLOUT) != 0;
+#endif
 }
 
 void TcpSocket::set_nodelay(bool enabled) noexcept {
@@ -215,6 +307,15 @@ TcpListener::~TcpListener() { close(); }
 
 bool TcpListener::valid() const noexcept {
   return handle_ != kInvalidHandle && handle_ != from_native(kInvalidSocket);
+}
+
+void TcpListener::interrupt() noexcept {
+  if (!valid()) return;
+#ifdef _WIN32
+  close();  // closesocket() is what cancels a pending accept() on Windows
+#else
+  ::shutdown(to_native(handle_), SHUT_RDWR);
+#endif
 }
 
 void TcpListener::close() noexcept {
@@ -278,8 +379,10 @@ Checked<TcpSocket> TcpListener::accept_one() noexcept {
   if (!valid()) return Checked<TcpSocket>::bad("net.listener_closed");
   sockaddr_storage storage{};
   socklen_t length = sizeof(storage);
-  const NativeSocket accepted =
-      ::accept(to_native(handle_), reinterpret_cast<sockaddr*>(&storage), &length);
+  NativeSocket accepted = kInvalidSocket;
+  do {
+    accepted = ::accept(to_native(handle_), reinterpret_cast<sockaddr*>(&storage), &length);
+  } while (accepted == kInvalidSocket && interrupted());
   if (accepted == kInvalidSocket) {
     return Checked<TcpSocket>::bad("net.accept_failed", last_socket_error());
   }

@@ -289,6 +289,7 @@ unsigned int shift_exponent(unsigned long long value) {
 
 struct device_context {
   bool open{false};
+  int users{0};  ///< backends that opened the context; the last one to leave closes it
   int device_index{-1};
   cudaStream_t stream{nullptr};
   cudaEvent_t kernel_start{nullptr};
@@ -452,7 +453,10 @@ extern "C" int tos_cuda_open(int device_index, char* error_out, int error_capaci
   std::lock_guard<std::mutex> lock(device_mutex());
   device_context& ctx = context();
   if (ctx.open) {
-    if (ctx.device_index == device_index) return TOS_CUDA_OK;
+    if (ctx.device_index == device_index) {
+      ++ctx.users;
+      return TOS_CUDA_OK;
+    }
     error.add("this process already owns a CUDA context on another device index");
     return TOS_CUDA_ALREADY_OPEN;
   }
@@ -488,6 +492,7 @@ extern "C" int tos_cuda_open(int device_index, char* error_out, int error_capaci
     return TOS_CUDA_DRIVER_ERROR;
   }
   ctx.device_index = device_index;
+  ctx.users = 1;
   ctx.open = true;
   return TOS_CUDA_OK;
 }
@@ -495,7 +500,7 @@ extern "C" int tos_cuda_open(int device_index, char* error_out, int error_capaci
 extern "C" void tos_cuda_close(void) {
   std::lock_guard<std::mutex> lock(device_mutex());
   device_context& ctx = context();
-  if (!ctx.open) return;
+  if (!ctx.open || --ctx.users > 0) return;
   if (ctx.kernel_stop != nullptr) {
     (void)cudaEventDestroy(ctx.kernel_stop);
     ctx.kernel_stop = nullptr;
@@ -574,7 +579,8 @@ extern "C" int tos_cuda_memory_info(unsigned long long* free_bytes, unsigned lon
   if (!context().open) return TOS_CUDA_NOT_OPEN;
   std::size_t free_memory = 0;
   std::size_t total_memory = 0;
-  const cudaError_t status = cudaMemGetInfo(&free_memory, &total_memory);
+  cudaError_t status = cudaSetDevice(context().device_index);
+  if (status == cudaSuccess) status = cudaMemGetInfo(&free_memory, &total_memory);
   if (status != cudaSuccess) return TOS_CUDA_DRIVER_ERROR;
   *free_bytes = static_cast<unsigned long long>(free_memory);
   *total_bytes = static_cast<unsigned long long>(total_memory);
@@ -623,6 +629,13 @@ extern "C" int tos_cuda_checksum_crc32c(const unsigned char* data, unsigned long
   if (!ctx.open) {
     error.add("the CUDA device context is not open");
     return TOS_CUDA_NOT_OPEN;
+  }
+  // The current device belongs to the calling thread: a pool thread starts on device 0,
+  // and a fact query for another index moves it. The stream lives on this one.
+  const cudaError_t selected = cudaSetDevice(ctx.device_index);
+  if (selected != cudaSuccess) {
+    error.add_failure("cudaSetDevice failed: ", selected);
+    return TOS_CUDA_DRIVER_ERROR;
   }
 
   // Chunking: equal chunks of a power-of-two byte length, each split over one block of

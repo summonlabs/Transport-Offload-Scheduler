@@ -27,6 +27,16 @@ struct FactorInputs {
   std::uint32_t fallback_depth{0};
 };
 
+/// Setup and transfer cost of one operation on a domain class in whole cost units, from
+/// the policy's and the request's economics. Saturates instead of wrapping.
+struct CostEstimate {
+  std::uint64_t setup_units{0};
+  std::uint64_t transfer_units{0};
+  [[nodiscard]] std::uint64_t total() const noexcept;
+};
+[[nodiscard]] CostEstimate estimate_cost(ExecutionDomainType type, const OperationRequest& request,
+                                         const SchedulerPolicy& policy) noexcept;
+
 /// Compute the named factor vector for one candidate. Pure function of its inputs:
 /// identical inputs always produce identical output.
 [[nodiscard]] FactorVector compute_factors(const FactorInputs& inputs);

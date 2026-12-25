@@ -7,20 +7,6 @@
 
 using namespace tos;
 
-namespace {
-
-std::vector<std::uint8_t> checksum_bytes(const std::vector<std::uint8_t>& input) {
-  ExecutionInvocation invocation;
-  invocation.operation_class = opclass::checksum_crc32c();
-  invocation.input = input;
-  const ExecutionOutcome outcome =
-      execute_operation_on_host(invocation, OperationClassRegistry::builtins());
-  TOS_CHECK(outcome.success);
-  return outcome.output;
-}
-
-}  // namespace
-
 TOS_TEST(crc32c_known_vector) {
   const char* text = "123456789";
   TOS_CHECK_EQ(crc32c(text, 9), 0xE3069283U);

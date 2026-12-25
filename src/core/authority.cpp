@@ -2,6 +2,7 @@
 #include "tos/core/authority.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -151,14 +152,35 @@ struct WorkerAuthority::Impl {
   std::unordered_map<std::uint64_t, WorkerBootId> current;
   std::unordered_map<std::uint64_t, WorkerId> boot_owner;
   std::unordered_set<std::uint64_t> fenced;
+  std::deque<std::uint64_t> fence_order;  ///< the fence set, oldest fence first
   std::unordered_map<std::uint64_t, std::string> labels;
   std::size_t max_fenced{4096};
+
+  /// Caller holds the mutex.
+  void add_fence(std::uint64_t boot) {
+    if (fenced.insert(boot).second) fence_order.push_back(boot);
+    trim();
+  }
+  void trim() {
+    while (fence_order.size() > max_fenced) {
+      fenced.erase(fence_order.front());
+      fence_order.pop_front();
+    }
+  }
 };
 
 WorkerAuthority::WorkerAuthority() : impl_(std::make_unique<Impl>()) {}
 WorkerAuthority::~WorkerAuthority() = default;
 
-Status WorkerAuthority::register_boot(WorkerId worker, WorkerBootId boot, std::string_view label) {
+void WorkerAuthority::set_max_fenced(std::size_t maximum) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->max_fenced = std::max<std::size_t>(1, maximum);
+  impl_->trim();
+}
+
+Status WorkerAuthority::register_boot(WorkerId worker, WorkerBootId boot, std::string_view label,
+                                      WorkerBootId* replaced) {
+  if (replaced != nullptr) *replaced = WorkerBootId{};
   if (!worker.valid()) return Status::failure("worker.invalid_identity");
   if (!boot.valid()) return Status::failure("worker.invalid_boot_identity");
   std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -176,17 +198,9 @@ Status WorkerAuthority::register_boot(WorkerId worker, WorkerBootId boot, std::s
                              "this worker incarnation is already registered");
     }
     // A new incarnation replaces the previous one; the previous boot is fenced.
-    impl_->fenced.insert(existing->second.value());
+    if (replaced != nullptr) *replaced = existing->second;
     impl_->boot_owner.erase(existing->second.value());
-  }
-  if (impl_->fenced.size() > impl_->max_fenced) {
-    // Bound the fence set: drop the oldest entries deterministically by value.
-    std::vector<std::uint64_t> ordered(impl_->fenced.begin(), impl_->fenced.end());
-    std::sort(ordered.begin(), ordered.end());
-    while (ordered.size() > impl_->max_fenced / 2) {
-      impl_->fenced.erase(ordered.front());
-      ordered.erase(ordered.begin());
-    }
+    impl_->add_fence(existing->second.value());
   }
   impl_->current[worker.value()] = boot;
   impl_->boot_owner[boot.value()] = worker;
@@ -217,8 +231,8 @@ bool WorkerAuthority::fenced_boot_id(WorkerBootId boot) const {
 Status WorkerAuthority::fence(WorkerId worker, WorkerBootId boot, std::string_view reason) {
   if (!boot.valid()) return Status::failure("worker.invalid_boot_identity");
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  impl_->fenced.insert(boot.value());
   impl_->boot_owner.erase(boot.value());
+  impl_->add_fence(boot.value());
   const auto found = impl_->current.find(worker.value());
   if (found != impl_->current.end() && found->second == boot) {
     impl_->current.erase(found);
@@ -228,8 +242,10 @@ Status WorkerAuthority::fence(WorkerId worker, WorkerBootId boot, std::string_vi
 }
 
 Status WorkerAuthority::fence_boot(WorkerBootId boot, std::string_view reason) {
+  // An unset identity in the fence set would be persisted, and the decoder refuses it.
+  if (!boot.valid()) return Status::failure("worker.invalid_boot_identity");
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  impl_->fenced.insert(boot.value());
+  impl_->add_fence(boot.value());
   const auto owner = impl_->boot_owner.find(boot.value());
   if (owner != impl_->boot_owner.end()) {
     const auto found = impl_->current.find(owner->second.value());

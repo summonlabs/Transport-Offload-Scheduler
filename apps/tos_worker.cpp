@@ -80,6 +80,12 @@ Prints "WORKER_READY <worker-id> <boot-id>" on stdout once registered.)");
     return 0;
   }
 
+  if (!arguments.only_known({"host", "port", "name", "node", "type", "domains", "provenance",
+                             "domain-base", "fault", "fault-after", "publish-load",
+                             "log-level"})) {
+    return 2;
+  }
+
   ExecutionDomainType type = ExecutionDomainType::kCpu;
   std::string type_token = arguments.get("type", "cpu");
   if (!parse_enum(type_token, type)) {
@@ -105,11 +111,14 @@ Prints "WORKER_READY <worker-id> <boot-id>" on stdout once registered.)");
     if (token == "error") level = LogLevel::kError;
     else if (token == "warn") level = LogLevel::kWarn;
     else if (token == "debug") level = LogLevel::kDebug;
+    else if (token != "info") {
+      std::cerr << "unknown log level: " << token << std::endl;
+      return 2;
+    }
   }
   log_set_level(level);
 
-  const std::uint32_t domain_count =
-      static_cast<std::uint32_t>(arguments.get_u64("domains", 1));
+  const std::uint32_t domain_count = arguments.get_u32("domains", 1);
   std::shared_ptr<IExecutionBackend> backend =
       make_backend(arguments, provenance, type_token, type, domain_count == 0 ? 1 : domain_count);
   if (backend == nullptr) return 1;
@@ -130,7 +139,8 @@ Prints "WORKER_READY <worker-id> <boot-id>" on stdout once registered.)");
     }
     config.fault = fault;
   }
-  config.fault_after_executions = static_cast<std::uint32_t>(arguments.get_u64("fault-after", 0));
+  config.fault_after_executions = arguments.get_u32("fault-after", 0);
+  const std::uint64_t republish = arguments.get_u64("publish-load", 0);
 
   dist::OffloadWorker worker(std::move(config));
   const Status registered = worker.connect_and_register();
@@ -142,7 +152,6 @@ Prints "WORKER_READY <worker-id> <boot-id>" on stdout once registered.)");
   log_write_stdout("WORKER_READY " + format_id(worker.worker_id().value()) + " " +
                    format_id(worker.boot_id().value()));
 
-  const std::uint64_t republish = arguments.get_u64("publish-load", 0);
   for (std::uint64_t i = 0; i < republish; ++i) {
     const Status published = worker.publish_load();
     if (!published) {

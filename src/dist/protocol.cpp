@@ -21,7 +21,6 @@ using codec::write_domain;
 
 void put_u64(ByteWriter& writer, std::uint64_t value) { writer.u64(value); }
 
-bool take_u64(ByteReader& reader, std::uint64_t& value) { return reader.u64(value); }
 
 template <class IdType>
 void put_id(ByteWriter& writer, IdType id) {

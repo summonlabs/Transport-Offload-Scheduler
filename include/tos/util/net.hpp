@@ -41,11 +41,18 @@ class TcpSocket {
   /// Half-close the connection. A blocked reader on another thread returns.
   void shutdown_both() noexcept;
 
+  /// End the sending direction only: the peer still receives everything sent so far.
+  void finish_sending() noexcept;
+  /// Read and drop what the peer still sends, until it closes or the time is over. Closing
+  /// a socket with unread data resets the connection and can take the last answer with it.
+  void drain(int milliseconds) noexcept;
   [[nodiscard]] Status send_all(const void* data, std::size_t length) noexcept;
   [[nodiscard]] Checked<std::size_t> recv_some(void* buffer, std::size_t capacity) noexcept;
   /// Read exactly length bytes. Returns "net.closed" when the peer closed first.
   [[nodiscard]] Status recv_exact(void* buffer, std::size_t length) noexcept;
 
+  /// Whether a small frame can be sent right now without waiting for the peer to read.
+  [[nodiscard]] bool writable() const noexcept;
   void set_nodelay(bool enabled) noexcept;
   [[nodiscard]] std::string peer_text() const;
 
@@ -72,7 +79,9 @@ class TcpListener {
   [[nodiscard]] Checked<TcpSocket> accept_one() noexcept;
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
   [[nodiscard]] bool valid() const noexcept;
-  /// Close the listener. A blocked accept() returns.
+  /// Make a blocked accept() on another thread return with an error.
+  void interrupt() noexcept;
+  /// Close the listener. The caller makes sure that no accept() is in progress.
   void close() noexcept;
 
  private:

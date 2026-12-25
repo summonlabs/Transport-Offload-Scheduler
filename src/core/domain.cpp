@@ -39,8 +39,7 @@ Status validate_domain_record(const ExecutionDomainRecord& record) {
   if (!record.parent_host.empty() && !is_printable_ascii(record.parent_host, kMaxLabelLength)) {
     return Status::failure("domain.invalid_parent_host");
   }
-  if (static_cast<int>(record.type) < 0 ||
-      static_cast<int>(record.type) >= kExecutionDomainTypeCount) {
+  if (static_cast<int>(record.type) >= kExecutionDomainTypeCount) {
     return Status::failure("domain.invalid_type");
   }
   if (record.capability.domain != record.id) {
@@ -53,14 +52,26 @@ Status validate_domain_record(const ExecutionDomainRecord& record) {
   if (record.capability.capability.max_payload_bytes > kMaxPayloadBytes) {
     return Status::failure("domain.payload_limit_exceeded");
   }
-  if (record.capability.capability.queue_capacity > kMaxCountableCapacity) {
-    return Status::failure("domain.queue_capacity_exceeded");
-  }
   if (record.capability.capability.max_concurrency == 0) {
     return Status::failure("domain.zero_concurrency");
   }
   if (!is_printable_ascii(record.capability.capability.backend_family, kMaxNameLength)) {
     return Status::failure("domain.invalid_backend_family");
+  }
+  // Everything below is written to the durable state, whose decoder refuses a longer text
+  // or operation list: a record that violates it could be saved but never loaded again.
+  if (record.compatibility.backend_family.size() > kMaxNameLength) {
+    return Status::failure("domain.invalid_backend_family");
+  }
+  if (record.topology.host_node.size() > kMaxLabelLength ||
+      record.topology.fabric.size() > kMaxLabelLength) {
+    return Status::failure("domain.topology_text_too_long");
+  }
+  if (record.capability.capability.operations.size() > kMaxOperationClasses) {
+    return Status::failure("domain.too_many_operations");
+  }
+  for (OperationClassId operation : record.capability.capability.operations) {
+    if (!operation.valid()) return Status::failure("domain.invalid_operation_class");
   }
   if (!is_printable_ascii(record.fence_reason, kMaxTextLength)) {
     return Status::failure("domain.invalid_fence_reason");
@@ -72,9 +83,6 @@ Status validate_domain_record(const ExecutionDomainRecord& record) {
   }
   if (record.load.utilization_percent > 100 || record.load.congestion_percent > 100) {
     return Status::failure("domain.utilization_out_of_range");
-  }
-  if (record.load.queue_depth > kMaxCountableCapacity || record.load.in_flight > kMaxCountableCapacity) {
-    return Status::failure("domain.queue_out_of_range");
   }
   if (record.provenance == Provenance::kUnsupported &&
       record.capability.provenance != Provenance::kUnsupported &&

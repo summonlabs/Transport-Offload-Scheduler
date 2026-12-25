@@ -130,6 +130,30 @@ Status validate_policy(const SchedulerPolicy& policy) {
     const std::int32_t weight = policy.weights[i];
     if (weight < 0 || weight > 100000) return Status::failure("policy.weight_out_of_range");
   }
+  // The durable decoder refuses an unknown value or a longer list, so an accepted policy
+  // that carries one would make the saved state unreadable.
+  const auto known_type = [](ExecutionDomainType type) {
+    return static_cast<std::size_t>(type) < kExecutionDomainTypeCount;
+  };
+  if (static_cast<std::uint8_t>(policy.offload_requirement) >
+          static_cast<std::uint8_t>(OffloadRequirement::kHostRequired) ||
+      static_cast<std::uint8_t>(policy.minimum_isolation) >
+          static_cast<std::uint8_t>(IsolationClass::kDedicatedDeviceService) ||
+      !std::all_of(policy.forbidden_domains.begin(), policy.forbidden_domains.end(), known_type) ||
+      !std::all_of(policy.preference_order.begin(), policy.preference_order.end(), known_type)) {
+    return Status::failure("policy.unknown_value");
+  }
+  if (policy.forbidden_domain_ids.size() > kMaxExecutionDomains) {
+    return Status::failure("policy.too_many_forbidden_domain_ids");
+  }
+  if (policy.forbidden_provenance.size() > 8) {
+    return Status::failure("policy.too_many_forbidden_provenance");
+  }
+  for (const std::vector<ExecutionDomainType>& chain : policy.fallback.chains) {
+    if (!std::all_of(chain.begin(), chain.end(), known_type)) {
+      return Status::failure("policy.unknown_value");
+    }
+  }
   if (policy.retry.max_attempts == 0 || policy.retry.max_attempts > kMaxRetryAttempts) {
     return Status::failure("policy.retry_bound_invalid");
   }

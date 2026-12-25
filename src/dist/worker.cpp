@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -51,6 +52,8 @@ struct OffloadWorker::Impl {
   WorkerConfig config;
   SocketRuntime sockets;
   TcpSocket socket;
+  std::mutex write_mutex;   ///< one frame at a time: publish_load() may run beside run()
+  std::mutex socket_mutex;  ///< the handle is not released while request_stop() uses it
   WorkerId worker;
   WorkerBootId boot;
   CoordinatorEpoch epoch;
@@ -66,6 +69,7 @@ struct OffloadWorker::Impl {
   [[nodiscard]] Status send_frame(MessageType type, const std::vector<std::uint8_t>& payload) {
     auto encoded = encode_frame(type, payload, config.max_frame_bytes);
     if (!encoded.ok()) return encoded.status;
+    std::lock_guard<std::mutex> lock(write_mutex);
     return socket.send_all(encoded.value.data(), encoded.value.size());
   }
 
@@ -150,7 +154,12 @@ const std::vector<ExecutionDomainRecord>& OffloadWorker::domains() const noexcep
   return impl_->domains;
 }
 
-void OffloadWorker::request_stop() { impl_->stopping.store(true); }
+void OffloadWorker::request_stop() {
+  impl_->stopping.store(true);
+  // run() is waiting for the next frame and only looks at the flag after one arrives.
+  std::lock_guard<std::mutex> lock(impl_->socket_mutex);
+  impl_->socket.shutdown_both();
+}
 
 Status OffloadWorker::connect_and_register() {
   if (impl_->config.backend == nullptr) return Status::failure("worker.no_backend");
@@ -258,7 +267,7 @@ Status OffloadWorker::connect_and_register() {
 }
 
 Status OffloadWorker::publish_load() {
-  for (const ExecutionDomainRecord& record : impl_->domains) {
+  for (ExecutionDomainRecord& record : impl_->domains) {
     LoadUpdateMessage load;
     load.domain = record.id;
     load.load = record.load;
@@ -268,6 +277,7 @@ Status OffloadWorker::publish_load() {
     load.load.evidence = EvidenceGeneration(record.load.evidence.value() + 1);
     const Status sent = impl_->send_frame(MessageType::kLoadUpdate, encode(load));
     if (!sent) return sent;
+    record.load = load.load;  // the next publication continues from this one
   }
   return Status::success();
 }
@@ -493,7 +503,10 @@ Status OffloadWorker::run() {
       }
     }
   }
-  impl_->socket.close();
+  {
+    std::scoped_lock lock(impl_->socket_mutex, impl_->write_mutex);
+    impl_->socket.close();
+  }
   impl_->connected.store(false);
   return Status::success();
 }

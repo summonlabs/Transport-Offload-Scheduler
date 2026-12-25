@@ -26,6 +26,8 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -77,6 +79,7 @@ SelectionOutcome outcome_for_reason(IneligibilityReason reason) noexcept {
     case IneligibilityReason::kStaleCapability:
     case IneligibilityReason::kHealthNotReady:
     case IneligibilityReason::kWorkerBootStale:
+    case IneligibilityReason::kCoordinatorEpochStale:
     case IneligibilityReason::kDomainFenced:
     case IneligibilityReason::kGenerationRegressed:
     case IneligibilityReason::kBackendGenerationStale:
@@ -141,6 +144,9 @@ struct Scheduler::Impl {
   /// scheduler and not only in the copy the caller happens to hold.
   std::unordered_set<std::uint64_t> retired_plans;
   std::deque<std::uint64_t> retired_order;
+  /// Plans whose attempt has failed, oldest first. They are kept for a possible retry and
+  /// make room for new plans at the bound, so failures alone can never exhaust it.
+  std::deque<std::uint64_t> settled_plans;
 
   mutable std::mutex reports_mutex;
   mutable std::vector<ReconciliationReport> reports;
@@ -151,6 +157,8 @@ struct Scheduler::Impl {
 
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
+  /// The runtime holds newer state than the file once it has been started.
+  bool started{false};
   std::atomic<IInterleavingHook*> hook{nullptr};
 
   std::atomic<std::uint64_t> operation_counter{0};
@@ -195,16 +203,6 @@ struct Scheduler::Impl {
     return channel;
   }
 
-  [[nodiscard]] const OperationClassDescriptor* descriptor(OperationClassId id) {
-    std::lock_guard<std::mutex> lock(registry_mutex);
-    return registry.find(id);
-  }
-
-  [[nodiscard]] std::string operation_class_name(OperationClassId id) {
-    std::lock_guard<std::mutex> lock(registry_mutex);
-    const OperationClassDescriptor* found = registry.find(id);
-    return found == nullptr ? std::string("UNKNOWN") : found->name;
-  }
 
   [[nodiscard]] std::uint64_t next_operation_id() {
     return operation_counter.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -214,23 +212,122 @@ struct Scheduler::Impl {
     return DispatchId(dispatch_counter.fetch_add(1, std::memory_order_relaxed) + 1);
   }
 
-  void store_plan(const ExecutionPlan& plan_in) {
-    std::lock_guard<std::mutex> lock(plans_mutex);
-    plans[plan_in.attempt.value()] = plan_in;
+  /// Keep allocated operation identities above the ones callers bring along. Values in
+  /// the upper half are left alone: adopting one would make the counter wrap to the
+  /// identities it handed out first.
+  void adopt_operation_id(TransportOperationId id) {
+    if (id.value() > (std::numeric_limits<std::uint64_t>::max() >> 1U)) return;
+    std::uint64_t current = operation_counter.load();
+    while (id.value() > current && !operation_counter.compare_exchange_weak(current, id.value())) {
+    }
   }
 
-  [[nodiscard]] bool find_plan(ExecutionAttemptId id, ExecutionPlan& out) const {
+  /// Make room at the pending-plan bound. Caller holds plans_mutex.
+  [[nodiscard]] bool slot_available_locked() {
+    while (plans.size() >= limits.max_pending_plans && !settled_plans.empty()) {
+      plans.erase(settled_plans.front());
+      settled_plans.pop_front();
+    }
+    return plans.size() < limits.max_pending_plans;
+  }
+
+  [[nodiscard]] bool plan_slot_available() {
     std::lock_guard<std::mutex> lock(plans_mutex);
-    const auto found = plans.find(id.value());
-    if (found == plans.end()) return false;
-    out = found->second;
+    return slot_available_locked();
+  }
+
+  /// Store a new plan of record under the pending-plan bound.
+  [[nodiscard]] bool store_new_plan(const ExecutionPlan& plan_in) {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    if (!slot_available_locked()) return false;
+    plans[plan_in.attempt.value()] = plan_in;
     return true;
   }
 
-  void erase_plan(ExecutionAttemptId id) {
+  /// Update the plan of record. A plan that was retired meanwhile (its completion can
+  /// arrive before the dispatch returns) stays retired.
+  void update_plan(const ExecutionPlan& plan_in) {
     std::lock_guard<std::mutex> lock(plans_mutex);
-    plans.erase(id.value());
+    const auto found = plans.find(plan_in.attempt.value());
+    if (found != plans.end()) found->second = plan_in;
   }
+
+  /// The plan stays available to retry(), but no longer occupies a pending slot.
+  void settle_plan(ExecutionAttemptId id) {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    settle_locked(id.value());
+  }
+
+  /// Caller holds plans_mutex.
+  void settle_locked(std::uint64_t id) {
+    if (plans.count(id) == 0U ||
+        std::find(settled_plans.rbegin(), settled_plans.rend(), id) != settled_plans.rend()) {
+      return;
+    }
+    // Entries of plans that a retry has consumed since are dropped here.
+    std::erase_if(settled_plans, [this](std::uint64_t entry) { return plans.count(entry) == 0U; });
+    settled_plans.push_back(id);
+  }
+
+  enum class PlanStanding { kPending, kRetired, kConsumed, kUnknown };
+
+  /// Caller holds plans_mutex.
+  [[nodiscard]] PlanStanding standing_locked(ExecutionAttemptId id) const {
+    if (retired_plans.count(id.value()) != 0U) return PlanStanding::kRetired;
+    const auto found = plans.find(id.value());
+    if (found == plans.end()) return PlanStanding::kUnknown;
+    return found->second.state == PlanState::kCreated || found->second.state == PlanState::kReserved
+               ? PlanStanding::kPending
+               : PlanStanding::kConsumed;
+  }
+
+  [[nodiscard]] PlanStanding plan_standing(ExecutionAttemptId id) const {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    return standing_locked(id);
+  }
+
+  /// Take a pending plan for dispatch, together with the reservation it holds. Exactly
+  /// one dispatch or cancellation gets it.
+  [[nodiscard]] PlanStanding claim_plan(ExecutionAttemptId id, ReservationId& held) {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    const PlanStanding standing = standing_locked(id);
+    if (standing == PlanStanding::kPending) {
+      ExecutionPlan& record = plans.find(id.value())->second;
+      record.state = PlanState::kDispatched;
+      held = record.reservation;
+    }
+    return standing;
+  }
+
+  /// Bind a reservation to a plan that is still pending and holds none.
+  [[nodiscard]] bool bind_reservation(const ExecutionPlan& reserved) {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    const auto found = plans.find(reserved.attempt.value());
+    if (found == plans.end() || found->second.state != PlanState::kCreated) return false;
+    found->second = reserved;
+    return true;
+  }
+
+  /// Remove a plan so that one caller can act on it.
+  [[nodiscard]] bool take_plan(ExecutionAttemptId id, bool pending_only, ExecutionPlan& out) {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    const auto found = plans.find(id.value());
+    if (found == plans.end()) return false;
+    if (pending_only && standing_locked(id) != PlanStanding::kPending) return false;
+    out = std::move(found->second);
+    plans.erase(found);
+    return true;
+  }
+
+  /// Put back a plan that was taken for a retry which could not be planned.
+  void return_plan(ExecutionPlan&& plan_in) {
+    std::lock_guard<std::mutex> lock(plans_mutex);
+    const std::uint64_t id = plan_in.attempt.value();
+    plans[id] = std::move(plan_in);
+    settle_locked(id);
+  }
+
+
 
   /// Retire a plan: it can never become dispatchable again, and the fact is kept
   /// under a bound so that a stale caller copy is refused.
@@ -246,22 +343,112 @@ struct Scheduler::Impl {
     }
   }
 
-  [[nodiscard]] bool plan_retired(ExecutionAttemptId id) const {
-    std::lock_guard<std::mutex> lock(plans_mutex);
-    return retired_plans.count(id.value()) != 0U;
+  // ---- shared steps --------------------------------------------------------
+
+  /// Whether the reservation policy applies to an execution domain class. Eligibility,
+  /// reservation and dispatch must give the same answer.
+  [[nodiscard]] static bool reservation_applies(const SchedulerPolicy& active_policy,
+                                                ExecutionDomainType type) {
+    if (!active_policy.reservation.enabled) return false;
+    if (active_policy.reservation.require_reservation_for_offload_only &&
+        type == ExecutionDomainType::kCpu) {
+      return false;
+    }
+    return std::any_of(active_policy.reservation.per_operation.begin(),
+                       active_policy.reservation.per_operation.end(),
+                       [](std::uint64_t amount) { return amount != 0; });
   }
 
-  [[nodiscard]] bool update_plan_state(ExecutionAttemptId id, PlanState state) {
-    std::lock_guard<std::mutex> lock(plans_mutex);
-    const auto found = plans.find(id.value());
-    if (found == plans.end()) return false;
-    found->second.state = state;
+  /// Return whatever a reservation still holds, committed to a dispatch or not.
+  void close_reservation(ReservationId id, std::string_view reason) {
+    if (!id.valid()) return;
+    Status closed = reservations.rollback(id, reason);
+    if (!closed) closed = reservations.release(id, reason);
+    (void)closed;
+  }
+
+  /// Compare a binding with live authority: the domain record, the policy, the epoch and
+  /// the worker incarnation, which may have been fenced or superseded on its own.
+  [[nodiscard]] AuthorityValidation revalidate(const AuthorityBinding& binding) const {
+    const SchedulerPolicy active_policy = policy_copy();
+    ExecutionDomainRecord record;
+    LiveAuthority live;
+    if (domains.get(binding.domain, record)) {
+      live = live_authority_of(record, epoch, active_policy.generation,
+                               active_policy.isolation_generation);
+    }
+    AuthorityValidation validation = validate_authority(binding, live, active_policy.freshness);
+    if (validation.valid && !workers.is_current(binding.worker, binding.worker_boot)) {
+      AuthorityMismatch mismatch;
+      mismatch.field = "worker_boot";
+      mismatch.bound = binding.worker_boot.value();
+      mismatch.observed = workers.current_boot(binding.worker).value();
+      mismatch.detail = "worker incarnation is no longer current";
+      validation.mismatches.push_back(std::move(mismatch));
+      validation.valid = false;
+      validation.code = "authority.stale";
+    }
+    return validation;
+  }
+
+  /// An operation may be planned again only when no attempt of it is in flight, has
+  /// succeeded, or may have had an effect that must not be repeated.
+  [[nodiscard]] bool may_run_again(TransportOperationId operation) const {
+    for (const ExecutionAttempt& attempt :
+         attempts.list_by_operation(operation, std::numeric_limits<std::size_t>::max())) {
+      if (!is_terminal_attempt(attempt.state) || attempt.state == AttemptState::kCompleted) {
+        return false;
+      }
+      const bool may_have_effect = attempt.resolution == AttemptResolution::kAmbiguous ||
+                                   attempt.resolution == AttemptResolution::kFencedMayHaveEffect ||
+                                   attempt.resolution == AttemptResolution::kCancelledAmbiguous;
+      if (may_have_effect && !is_replay_safe(attempt.side_effect)) return false;
+    }
     return true;
   }
 
-  [[nodiscard]] std::size_t plan_count() const {
-    std::lock_guard<std::mutex> lock(plans_mutex);
-    return plans.size();
+  /// Classify every attempt in flight that matches and close what it holds.
+  template <class Predicate>
+  void withdraw_attempts(Predicate matches, const std::string& reason) {
+    for (const ExecutionAttempt& attempt : attempts.list_live()) {
+      if (!matches(attempt)) continue;
+      const bool may_have_effect =
+          attempt.state == AttemptState::kDispatched || attempt.state == AttemptState::kDispatching;
+      const Status status = may_have_effect ? attempts.mark_ambiguous(attempt.id, reason)
+                                            : attempts.mark_fenced(attempt.id, false, reason);
+      (void)status;
+      retire_plan(attempt.id);
+    }
+  }
+
+  /// Withdraw everything a fenced worker incarnation owns.
+  void withdraw_boot(WorkerBootId boot, std::string_view reason) {
+    const std::size_t affected = domains.fence_worker_boot(boot, reason);
+    for (const ExecutionDomainRecord& domain : domains.all()) {
+      if (domain.worker_boot == boot) reservations.invalidate_domain(domain.id, reason);
+    }
+    withdraw_attempts([boot](const ExecutionAttempt& attempt) { return attempt.worker_boot == boot; },
+                      "worker incarnation fenced: " + std::string(reason));
+    log_write(LogLevel::kInfo, "scheduler",
+              "fenced worker boot " + format_id(boot.value()) + " affecting " +
+                  std::to_string(affected) + " domain(s)");
+  }
+
+  /// Publish a record or capacity together with its accounting. The ledger comes first
+  /// because it is the side that can refuse: a refused capacity must not stay published.
+  [[nodiscard]] Status with_capacity(ExecutionDomainId domain, const CapacityVector& capacity,
+                                     const std::function<Status()>& publish) {
+    ExecutionDomainRecord existing;
+    const CapacityVector previous =
+        domains.get(domain, existing) ? existing.capacity : CapacityVector{};
+    const Status applied = reservations.set_capacity(domain, capacity);
+    if (!applied) return applied;
+    const Status published = publish();
+    if (!published) {
+      const Status restored = reservations.set_capacity(domain, previous);
+      (void)restored;
+    }
+    return published;
   }
 
   // ---- eligibility ---------------------------------------------------------
@@ -401,20 +588,20 @@ struct Scheduler::Impl {
       return reject(IneligibilityReason::kHealthNotReady, "domain reports itself unhealthy");
     }
 
-    if (active_policy.reservation.enabled) {
-      const bool needs_reservation =
-          !active_policy.reservation.require_reservation_for_offload_only ||
-          domain.is_offload_engine();
-      if (needs_reservation) {
-        ResourceAmounts amounts{};
-        for (std::size_t i = 0; i < kResourceKindCount; ++i) {
-          amounts[i] = active_policy.reservation.per_operation[i];
-        }
-        if (!reservations.has_capacity(domain.id, amounts)) {
-          return reject(IneligibilityReason::kCapacityUnavailable,
-                        "declared execution capacity is exhausted");
-        }
-      }
+    const std::uint64_t cost = estimate_cost(domain.type, request, active_policy).total();
+    if (active_policy.maximum_cost_units != 0 && cost > active_policy.maximum_cost_units) {
+      return reject(IneligibilityReason::kPolicyForbidden,
+                    "estimated cost exceeds the policy's cost ceiling");
+    }
+    if (request.economics.has_value() && request.economics->maximum_total_cost_units != 0 &&
+        cost > request.economics->maximum_total_cost_units) {
+      return reject(IneligibilityReason::kDomainNotAllowed,
+                    "estimated cost exceeds the request's cost ceiling");
+    }
+    if (reservation_applies(active_policy, domain.type) &&
+        !reservations.has_capacity(domain.id, active_policy.reservation.per_operation)) {
+      return reject(IneligibilityReason::kCapacityUnavailable,
+                    "declared execution capacity is exhausted");
     }
 
     evaluation.eligible = true;
@@ -503,7 +690,8 @@ struct Scheduler::Impl {
           ++explanation.rejected_candidates;
           reason_histogram[evaluation.reason] += 1;
         }
-        if (explanation.candidates.size() < active_policy.max_reported_candidates) {
+        if (explanation.candidates.size() <
+            std::min(active_policy.max_reported_candidates, limits.max_reported_candidates)) {
           explanation.candidates.push_back(std::move(evaluation));
         }
       }
@@ -598,7 +786,8 @@ struct Scheduler::Impl {
       return result;
     }
 
-    if (plan_count() >= limits.max_pending_plans) {
+
+    if (!plan_slot_available()) {
       result.status = Status::failure("plan.limit_reached");
       explanation.outcome = SelectionOutcome::kDeferred;
       add_reason(explanation, "plan.limit_reached");
@@ -608,8 +797,8 @@ struct Scheduler::Impl {
     OperationRequest effective = request;
     if (!effective.operation_id.valid()) {
       effective.operation_id = TransportOperationId(next_operation_id());
-    } else if (effective.operation_id.value() > operation_counter.load()) {
-      operation_counter.store(effective.operation_id.value());
+    } else {
+      adopt_operation_id(effective.operation_id);
     }
 
     ExecutionPlan plan;
@@ -620,6 +809,10 @@ struct Scheduler::Impl {
     plan.domain_type = selected->type;
     plan.provenance = selected->provenance;
     plan.side_effect = effective_side_effect(class_side_effect, effective.side_effect_override);
+    if (effective.completion_may_produce_side_effects) {
+      plan.side_effect =
+          effective_side_effect(plan.side_effect, SideEffectClass::kAtMostOnceRequired);
+    }
     plan.attempt = attempts.allocate_id();
     plan.attempt_generation = attempts.allocate_generation(plan.operation);
     plan.fallback = context.fallback;
@@ -669,7 +862,17 @@ struct Scheduler::Impl {
     }
 
     plan.explanation = explanation;
-    store_plan(plan);
+    if (!store_new_plan(plan)) {
+      // The last slot went to a concurrent plan after the check above.
+      DecisionExplanation deferred;
+      deferred.outcome = SelectionOutcome::kDeferred;
+      deferred.operation_class_name = explanation.operation_class_name;
+      deferred.policy_generation = explanation.policy_generation;
+      add_reason(deferred, "plan.limit_reached");
+      result.explanation = std::move(deferred);
+      result.status = Status::failure("plan.limit_reached");
+      return result;
+    }
     stat_plans_created.fetch_add(1, std::memory_order_relaxed);
     result.planned = true;
     result.plan = std::move(plan);
@@ -691,6 +894,18 @@ Scheduler::Scheduler(SchedulerOptions options) : impl_(std::make_unique<Impl>(st
                                                             ? kMaxExecutionDomains
                                                             : impl_->limits.max_domains);
   (void)bounded;
+  // Every other configured bound is enforced by the component that owns the records.
+  if (impl_->limits.max_outstanding_reservations == 0) {
+    impl_->limits.max_outstanding_reservations = kMaxOutstandingReservations;
+  }
+  if (impl_->limits.max_live_attempts == 0) impl_->limits.max_live_attempts = kMaxLiveAttempts;
+  if (impl_->limits.max_historical_attempts == 0) {
+    impl_->limits.max_historical_attempts = kMaxHistoricalAttempts;
+  }
+  if (impl_->limits.max_fenced_boots == 0) impl_->limits.max_fenced_boots = 4096;
+  impl_->reservations.set_max_outstanding(impl_->limits.max_outstanding_reservations);
+  impl_->attempts.set_limits(impl_->limits.max_live_attempts, impl_->limits.max_historical_attempts);
+  impl_->workers.set_max_fenced(impl_->limits.max_fenced_boots);
 }
 
 Scheduler::~Scheduler() {
@@ -717,6 +932,7 @@ SchedulerPolicy Scheduler::policy() const { return impl_->policy_copy(); }
 Status Scheduler::set_policy(SchedulerPolicy policy_in) {
   const Status valid = validate_policy(policy_in);
   if (!valid) return valid;
+  SchedulerPolicy previous;
   {
     std::unique_lock<std::shared_mutex> lock(impl_->policy_mutex);
     if (policy_in.generation.value() < impl_->policy.generation.value()) {
@@ -725,9 +941,28 @@ Status Scheduler::set_policy(SchedulerPolicy policy_in) {
     if (policy_in.generation == impl_->policy.generation) {
       policy_in.generation = PolicyGeneration(impl_->policy.generation.value() + 1);
     }
+    previous = impl_->policy;
     impl_->policy = policy_in;
   }
-  return Status::success();
+  const Status saved = persist_mutation();
+  if (!saved) {
+    // The change is reported as refused, so it is taken back. The generation still moves
+    // on: nothing decided under the withdrawn policy may be dispatched.
+    std::unique_lock<std::shared_mutex> lock(impl_->policy_mutex);
+    if (impl_->policy.generation == policy_in.generation) {
+      previous.generation = policy_in.generation.next();
+      impl_->policy = previous;
+    }
+  }
+  return saved;
+}
+
+Status Scheduler::persist_mutation() {
+  if (!impl_->options.enable_persistence || !impl_->options.persist_on_mutation ||
+      !impl_->running.load()) {
+    return Status::success();
+  }
+  return save_state();
 }
 
 PolicyGeneration Scheduler::policy_generation() const noexcept {
@@ -760,8 +995,9 @@ Status Scheduler::start() {
   if (impl_->running.load()) return Status::failure("scheduler.already_running");
   impl_->stopping.store(false);
 
-  if (impl_->options.enable_persistence && impl_->options.recover_on_start &&
-      !impl_->options.state_path.empty()) {
+  const bool durable = impl_->options.enable_persistence && impl_->options.recover_on_start &&
+                       !impl_->options.state_path.empty();
+  if (durable && !impl_->started) {
     const Status recovered = load_state();
     if (!recovered && recovered.code != "state.missing" && recovered.code != "file.missing") {
       return recovered;
@@ -780,11 +1016,9 @@ Status Scheduler::start() {
     }
   }
 
-  const std::uint64_t base_epoch =
-      std::max(impl_->options.initial_epoch.value(), impl_->persisted_generation.published()
-                                                       ? impl_->epoch.value()
-                                                       : 0ULL);
-  impl_->epoch = CoordinatorEpoch(base_epoch + 1);
+  // Above the configured, the recovered and any epoch this object has already used.
+  impl_->epoch =
+      CoordinatorEpoch(std::max(impl_->options.initial_epoch.value(), impl_->epoch.value())).next();
   impl_->local_worker = WorkerId(process_unique_u64());
   impl_->local_boot = WorkerBootId(process_unique_u64());
   const Status boot = impl_->workers.register_boot(impl_->local_worker, impl_->local_boot, "local");
@@ -793,6 +1027,14 @@ Status Scheduler::start() {
   {
     std::lock_guard<std::mutex> lock(impl_->reports_mutex);
     impl_->reports.clear();
+  }
+  impl_->started = true;
+  if (durable) {
+    // The new epoch is durable before anything is decided under it. Otherwise a crash
+    // hands the same epoch, attempt and dispatch identities to the next incarnation and
+    // late traffic of this one would be accepted there.
+    const Status saved = save_state();
+    if (!saved) return saved;
   }
   impl_->running.store(true);
   return Status::success();
@@ -827,18 +1069,19 @@ Status Scheduler::shutdown() {
   {
     std::lock_guard<std::mutex> lock(impl_->plans_mutex);
     impl_->plans.clear();
+    impl_->settled_plans.clear();
   }
 
   impl_->fire(HookPoint::kAfterShutdownFence, HookContext{});
-
+  Status saved = Status::success();
   if (impl_->options.enable_persistence && !impl_->options.state_path.empty()) {
-    const Status saved = save_state();
+    saved = save_state();
     if (!saved) {
       log_write(LogLevel::kWarn, "scheduler", std::string("state save on shutdown failed: ") + saved.code);
     }
   }
   impl_->running.store(false);
-  return Status::success();
+  return saved;  // stopped in any case, but not reported as durable when it is not
 }
 
 // ---------------------------------------------------------------------------
@@ -855,13 +1098,11 @@ Status Scheduler::register_domain(const ExecutionDomainRecord& record) {
   if (effective.name.empty()) {
     effective.name = std::string("domain.") + std::to_string(effective.id.value());
   }
-  auto upserted = impl_->domains.upsert(effective);
-  if (!upserted.ok()) return upserted.status;
-  if (effective.capacity != CapacityVector{}) {
-    const Status capacity = impl_->reservations.set_capacity(effective.id, effective.capacity);
-    if (!capacity) return capacity;
-  }
-  return Status::success();
+  const Status published = impl_->with_capacity(effective.id, effective.capacity, [&] {
+    return impl_->domains.upsert(effective, false, &impl_->workers).status;
+  });
+  if (!published) return published;
+  return persist_mutation();
 }
 
 Checked<DomainUpdateResult> Scheduler::update_domain(const ExecutionDomainRecord& record) {
@@ -874,11 +1115,14 @@ Checked<DomainUpdateResult> Scheduler::update_domain(const ExecutionDomainRecord
     effective.worker = impl_->local_worker;
     effective.worker_boot = impl_->local_boot;
   }
-  auto updated = impl_->domains.upsert(effective);
-  if (updated.ok() && effective.capacity != CapacityVector{}) {
-    const Status capacity = impl_->reservations.set_capacity(effective.id, effective.capacity);
-    if (!capacity) return Checked<DomainUpdateResult>::bad(capacity.code, capacity.message);
-  }
+  Checked<DomainUpdateResult> updated;
+  const Status published = impl_->with_capacity(effective.id, effective.capacity, [&] {
+    updated = impl_->domains.upsert(effective, false, &impl_->workers);
+    return updated.status;
+  });
+  if (!published) return Checked<DomainUpdateResult>::bad(published.code, published.message);
+  const Status saved = persist_mutation();
+  if (!saved) return Checked<DomainUpdateResult>::bad(saved.code, saved.message);
   return updated;
 }
 
@@ -886,8 +1130,9 @@ Status Scheduler::publish_capability(const CapabilityRecord& capability) {
   return impl_->domains.publish_capability(capability);
 }
 
-Status Scheduler::publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load) {
-  return impl_->domains.publish_load(domain, load);
+Status Scheduler::publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load,
+                               WorkerBootId publisher) {
+  return impl_->domains.publish_load(domain, load, publisher);
 }
 
 Status Scheduler::publish_locality(ExecutionDomainId domain, const DomainLocality& locality) {
@@ -904,13 +1149,24 @@ Status Scheduler::publish_compatibility(ExecutionDomainId domain,
 }
 
 Status Scheduler::publish_capacity(ExecutionDomainId domain, const CapacityVector& capacity) {
-  const Status published = impl_->domains.publish_capacity(domain, capacity);
-  if (!published) return published;
-  return impl_->reservations.set_capacity(domain, capacity);
+  return impl_->with_capacity(domain, capacity,
+                              [&] { return impl_->domains.publish_capacity(domain, capacity); });
 }
 
 Status Scheduler::register_worker_boot(WorkerId worker, WorkerBootId boot, std::string_view label) {
-  return impl_->workers.register_boot(worker, boot, label);
+  WorkerBootId replaced;
+  const Status registered = impl_->workers.register_boot(worker, boot, label, &replaced);
+  if (!registered) return registered;
+  if (replaced.valid()) {
+    // The superseded incarnation is fenced like a dead one: its domains, reservations and
+    // attempts must not outlive it, or its completions would still be authoritative.
+    impl_->withdraw_boot(replaced, "superseded by a new incarnation of the same worker");
+    const Status saved = persist_mutation();
+    if (!saved) {
+      log_write(LogLevel::kWarn, "scheduler", "fence of a superseded incarnation not saved: " + saved.code);
+    }
+  }
+  return Status::success();
 }
 
 // ---------------------------------------------------------------------------
@@ -946,23 +1202,23 @@ PlanResult Scheduler::plan(const OperationRequest& request,
 Status Scheduler::reserve(ExecutionPlan& plan) {
   if (impl_->stopping.load()) return Status::failure("scheduler.shutting_down");
   if (plan.state != PlanState::kCreated) return Status::failure("plan.not_reservable");
+  // The plan of record decides, not the caller's copy: capacity bound to a plan that was
+  // cancelled, dispatched or already reserved could never be returned.
+  switch (impl_->plan_standing(plan.attempt)) {
+    case Impl::PlanStanding::kPending: break;
+    case Impl::PlanStanding::kRetired: return Status::failure("plan.cancelled");
+    case Impl::PlanStanding::kConsumed: return Status::failure("plan.consumed");
+    case Impl::PlanStanding::kUnknown: return Status::failure("plan.not_found");
+  }
   const SchedulerPolicy active_policy = impl_->policy_copy();
-  if (!active_policy.reservation.enabled) {
+  if (!Impl::reservation_applies(active_policy, plan.domain_type)) {
+    ExecutionPlan reserved = plan;
+    reserved.state = PlanState::kReserved;
+    if (!impl_->bind_reservation(reserved)) return Status::failure("plan.not_reservable");
     plan.state = PlanState::kReserved;
-    impl_->store_plan(plan);
     return Status::success();
   }
-  ResourceAmounts amounts{};
-  bool any = false;
-  for (std::size_t i = 0; i < kResourceKindCount; ++i) {
-    amounts[i] = active_policy.reservation.per_operation[i];
-    any = any || amounts[i] != 0;
-  }
-  if (!any) {
-    plan.state = PlanState::kReserved;
-    impl_->store_plan(plan);
-    return Status::success();
-  }
+  const ResourceAmounts amounts = active_policy.reservation.per_operation;
 
   HookContext hook_context;
   hook_context.operation = plan.operation;
@@ -984,11 +1240,17 @@ Status Scheduler::reserve(ExecutionPlan& plan) {
   if (!acquired.ok()) {
     return Status::failure(acquired.status.code, acquired.status.message);
   }
-  plan.reservation = acquired.value;
-  plan.reserved_amounts = amounts;
-  plan.binding.reservation = acquired.value;
-  plan.state = PlanState::kReserved;
-  impl_->store_plan(plan);
+  ExecutionPlan reserved = plan;
+  reserved.reservation = acquired.value;
+  reserved.reserved_amounts = amounts;
+  reserved.binding.reservation = acquired.value;
+  reserved.state = PlanState::kReserved;
+  if (!impl_->bind_reservation(reserved)) {
+    // Cancelled, or reserved through another copy, while the capacity was acquired.
+    impl_->close_reservation(acquired.value, "plan is no longer reservable");
+    return Status::failure("plan.not_reservable");
+  }
+  plan = std::move(reserved);
   return Status::success();
 }
 
@@ -1010,20 +1272,20 @@ DispatchResult Scheduler::dispatch(ExecutionPlan& plan) {
       plan.state == PlanState::kCancelled || plan.state == PlanState::kRejected) {
     return fail(DispatchRejection::kPlanConsumed, "plan.consumed");
   }
-  if (impl_->plan_retired(plan.attempt)) {
-    // The plan of record was cancelled or consumed after this copy was taken.
-    return fail(DispatchRejection::kPlanConsumed, "plan.cancelled");
-  }
-
-  const SchedulerPolicy active_policy = impl_->policy_copy();
-  bool reservation_required = false;
-  if (active_policy.reservation.enabled) {
-    for (std::size_t i = 0; i < kResourceKindCount; ++i) {
-      reservation_required = reservation_required || active_policy.reservation.per_operation[i] != 0;
+  // The plan of record decides, not the caller's copy: it may have been cancelled or
+  // dispatched after this copy was taken.
+  const auto refuse_standing = [&fail](Impl::PlanStanding standing) {
+    if (standing == Impl::PlanStanding::kUnknown) {
+      return fail(DispatchRejection::kPlanNotFound, "plan.not_found");
     }
-  }
-  (void)active_policy;  // the pre-race snapshot is used only for the reservation gate
-  if (reservation_required && !plan.reservation.valid()) {
+    return fail(DispatchRejection::kPlanConsumed, standing == Impl::PlanStanding::kRetired
+                                                      ? "plan.cancelled"
+                                                      : "plan.consumed");
+  };
+  const Impl::PlanStanding standing = impl_->plan_standing(plan.attempt);
+  if (standing != Impl::PlanStanding::kPending) return refuse_standing(standing);
+  if (Impl::reservation_applies(impl_->policy_copy(), plan.domain_type) &&
+      !plan.reservation.valid()) {
     return fail(DispatchRejection::kReservationInvalid, "plan.reservation_required",
                 "execution capacity must be reserved before dispatch");
   }
@@ -1037,34 +1299,30 @@ DispatchResult Scheduler::dispatch(ExecutionPlan& plan) {
 
   // The policy is read again here, after the race window: whatever changed while
   // this dispatch was in flight must invalidate the plan rather than be ignored.
-  const SchedulerPolicy revalidation_policy = impl_->policy_copy();
-  ExecutionDomainRecord domain_record;
-  const bool present = impl_->domains.get(plan.domain, domain_record);
-  LiveAuthority live;
-  if (present) {
-    live = live_authority_of(domain_record, impl_->epoch, revalidation_policy.generation,
-                             revalidation_policy.isolation_generation);
-  }
-  const AuthorityValidation validation =
-      validate_authority(plan.binding, live, revalidation_policy.freshness);
+  const AuthorityValidation validation = impl_->revalidate(plan.binding);
   impl_->fire(HookPoint::kAfterRevalidate, hook_context);
-  if (!validation.valid) {
+  // From here on this call owns the plan: a cancellation or a second dispatch of another
+  // copy finds it taken, and only the owner touches the reservation.
+  ReservationId held;
+  const Impl::PlanStanding claimed = impl_->claim_plan(plan.attempt, held);
+  if (claimed != Impl::PlanStanding::kPending) return refuse_standing(claimed);
+  if (held.valid()) {
+    // This copy may be older than the reservation, which must be settled all the same.
+    plan.reservation = held;
+    plan.binding.reservation = held;
+  }
+  const auto refuse_stale = [this, &plan, &fail](const AuthorityValidation& stale) {
+    const std::string field =
+        stale.mismatches.empty() ? std::string("stale authority") : stale.mismatches.front().field;
     plan.state = PlanState::kRejected;
     plan.explanation.outcome = SelectionOutcome::kRevalidationRequired;
-    add_reason(plan.explanation, validation.code,
-               validation.mismatches.empty() ? std::string()
-                                             : validation.mismatches.front().field);
-    impl_->store_plan(plan);
-    if (plan.reservation.valid()) {
-      const Status rolled = impl_->reservations.rollback(plan.reservation, "dispatch revalidation");
-      (void)rolled;
-    }
-    return fail(DispatchRejection::kAuthorityStale, validation.code,
-                validation.mismatches.empty() ? std::string("stale authority")
-                                              : validation.mismatches.front().field);
-  }
-
-  if (revalidation_policy.reservation.enabled && plan.reservation.valid()) {
+    add_reason(plan.explanation, stale.code, field);
+    impl_->close_reservation(plan.reservation, "dispatch revalidation");
+    impl_->retire_plan(plan.attempt);
+    return fail(DispatchRejection::kAuthorityStale, stale.code, field);
+  };
+  if (!validation.valid) return refuse_stale(validation);
+  if (plan.reservation.valid()) {
     impl_->fire(HookPoint::kBeforeReservationCommit, hook_context);
     const Status committed = impl_->reservations.commit(
         plan.reservation, plan.binding.domain_generation, plan.binding.capability_generation,
@@ -1072,8 +1330,8 @@ DispatchResult Scheduler::dispatch(ExecutionPlan& plan) {
     impl_->fire(HookPoint::kAfterReservationCommit, hook_context);
     if (!committed) {
       plan.state = PlanState::kRejected;
-      const Status rolled = impl_->reservations.rollback(plan.reservation, committed.code);
-      (void)rolled;
+      impl_->close_reservation(plan.reservation, committed.code);
+      impl_->retire_plan(plan.attempt);
       return fail(DispatchRejection::kReservationInvalid, committed.code, committed.message);
     }
   }
@@ -1105,11 +1363,34 @@ DispatchResult Scheduler::dispatch(ExecutionPlan& plan) {
   const Status registered = impl_->attempts.register_attempt(registration);
   impl_->fire(HookPoint::kAfterAttemptRegistration, hook_context);
   if (!registered) {
-    if (plan.reservation.valid()) {
-      const Status rolled = impl_->reservations.rollback(plan.reservation, registered.code);
-      (void)rolled;
-    }
+    plan.state = PlanState::kRejected;
+    impl_->close_reservation(plan.reservation, registered.code);
+    impl_->retire_plan(plan.attempt);
     return fail(DispatchRejection::kAttemptRegistrationFailed, registered.code, registered.message);
+  }
+
+  // A fence, a policy change or a shutdown that landed since the validation above found no
+  // attempt to classify. Now that the attempt is registered either they see it or this
+  // check sees them, so nothing is sent under authority that is already gone.
+  const AuthorityValidation confirmed = impl_->revalidate(plan.binding);
+  if (impl_->stopping.load() || !confirmed.valid) {
+    const Status fenced =
+        impl_->attempts.mark_fenced(plan.attempt, false, "authority withdrawn before the send");
+    (void)fenced;
+    if (!confirmed.valid) return refuse_stale(confirmed);
+    plan.state = PlanState::kRejected;
+    impl_->close_reservation(plan.reservation, "scheduler shutdown");
+    impl_->retire_plan(plan.attempt);
+    return fail(DispatchRejection::kShutdownInProgress, "scheduler.shutting_down");
+  }
+  ExecutionAttempt registered_attempt;
+  if (impl_->attempts.get(plan.attempt, registered_attempt) &&
+      is_terminal_attempt(registered_attempt.state) && !registered_attempt.completion_committed) {
+    // Cancelled between registration and the send: the executor must not see it.
+    plan.state = PlanState::kCancelled;
+    impl_->close_reservation(plan.reservation, "cancelled before the send");
+    impl_->retire_plan(plan.attempt);
+    return fail(DispatchRejection::kCancelled, "attempt.cancelled");
   }
 
   DispatchEnvelope envelope;
@@ -1138,10 +1419,8 @@ DispatchResult Scheduler::dispatch(ExecutionPlan& plan) {
     const Status failed = impl_->attempts.mark_failed(plan.attempt, FailureKind::kTransportFailure,
                                                       "no dispatch channel is configured");
     (void)failed;
-    if (plan.reservation.valid()) {
-      const Status released = impl_->reservations.release(plan.reservation, "no dispatch channel");
-      (void)released;
-    }
+    impl_->close_reservation(plan.reservation, "no dispatch channel");
+    impl_->settle_plan(plan.attempt);
     return fail(DispatchRejection::kTransportFailure, "channel.absent");
   }
 
@@ -1153,24 +1432,23 @@ DispatchResult Scheduler::dispatch(ExecutionPlan& plan) {
     const Status failed =
         impl_->attempts.mark_failed(plan.attempt, FailureKind::kTransportFailure, sent.code);
     (void)failed;
-    if (plan.reservation.valid()) {
-      const Status released = impl_->reservations.release(plan.reservation, "transport failure");
-      (void)released;
-    }
+    impl_->close_reservation(plan.reservation, "transport failure");
     plan.state = PlanState::kRejected;
-    impl_->store_plan(plan);
+    impl_->update_plan(plan);
+    impl_->settle_plan(plan.attempt);
     return fail(DispatchRejection::kTransportFailure, sent.code, sent.message);
   }
 
   const Status marked = impl_->attempts.mark_dispatched(plan.attempt, dispatch_id);
-  if (!marked && marked.code != "attempt.not_dispatching") {
-    // A fast completion may already have moved the attempt past DISPATCHING, which
-    // is exactly why the attempt was registered before the channel was called.
+  if (!marked && marked.code != "attempt.not_dispatching" && marked.code != "attempt.not_found") {
+    // A fast completion may already have moved the attempt past DISPATCHING (or even out
+    // of the bounded history), which is exactly why the attempt was registered before the
+    // channel was called.
     return fail(DispatchRejection::kAttemptRegistrationFailed, marked.code, marked.message);
   }
   plan.dispatch = dispatch_id;
   plan.state = PlanState::kDispatched;
-  impl_->store_plan(plan);
+  impl_->update_plan(plan);
 
   result.dispatched = true;
   result.dispatch = dispatch_id;
@@ -1188,6 +1466,8 @@ DispatchOutcome Scheduler::plan_reserve_dispatch(const OperationRequest& request
   ExecutionPlan working = outcome.plan_result.plan;
   const Status reserved = reserve(working);
   if (!reserved) {
+    // The caller only gets the rejected plan back, so nobody could ever cancel it.
+    impl_->retire_plan(working.attempt);
     working.state = PlanState::kRejected;
     outcome.plan_result.plan = working;
     outcome.dispatch_result.status = reserved;
@@ -1225,13 +1505,12 @@ CompletionOutcome Scheduler::complete(const CompletionSubmission& submission) {
   outcome = impl_->attempts.commit_completion(submission);
   impl_->fire(HookPoint::kAfterCompletionCommit, hook_context);
 
-  if (outcome.committed && !outcome.idempotent) {
-    if (outcome.attempt.reservation.valid()) {
-      const Status released =
-          impl_->reservations.release(outcome.attempt.reservation, "completion committed");
-      (void)released;
-    }
-    impl_->erase_plan(outcome.attempt.id);
+  const bool closed_ambiguous =
+      !outcome.committed && outcome.rejection == CompletionRejection::kAccepted;
+  if ((outcome.committed && !outcome.idempotent) || closed_ambiguous) {
+    impl_->close_reservation(outcome.attempt.reservation,
+                             closed_ambiguous ? "outcome unknown" : "completion committed");
+    impl_->retire_plan(outcome.attempt.id);
   } else if (!outcome.committed) {
     impl_->stat_completion_rejections.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1243,7 +1522,7 @@ Status Scheduler::report_failure(ExecutionAttemptId attempt, FailureKind kind,
   ExecutionAttempt stored;
   if (!impl_->attempts.get(attempt, stored)) return Status::failure("attempt.not_found");
   Status status = Status::success();
-  bool release_reservation = false;
+  bool retryable = false;
   switch (kind) {
     case FailureKind::kAmbiguousOutcome:
     case FailureKind::kWorkerDeath:
@@ -1261,16 +1540,21 @@ Status Scheduler::report_failure(ExecutionAttemptId attempt, FailureKind kind,
     case FailureKind::kCancelled:
     case FailureKind::kNone:
       status = impl_->attempts.mark_failed(attempt, kind, detail);
-      release_reservation = true;
+      retryable = true;
       break;
   }
-  if (status && release_reservation && stored.reservation.valid()) {
-    const Status released = impl_->reservations.release(stored.reservation, to_string(kind));
-    (void)released;
+  if (!status) return status;
+  // The executor has answered, so the slot is free whatever became of the operation; an
+  // unknown outcome would otherwise take capacity away for ever.
+  impl_->close_reservation(stored.reservation, to_string(kind));
+  // After a definitive failure the plan of record is retained: retry re-runs eligibility
+  // from the request the plan carries. It is retired when the operation is superseded,
+  // cancelled or completed. An ambiguous attempt is never retried.
+  if (retryable) {
+    impl_->settle_plan(attempt);
+  } else {
+    impl_->retire_plan(attempt);
   }
-  // The plan of record is retained: retry re-runs eligibility from the request the
-  // plan carries. It is retired when the operation is superseded, cancelled or
-  // completed, which bounds the map.
   return status;
 }
 
@@ -1323,10 +1607,24 @@ RetryResult Scheduler::retry(ExecutionAttemptId attempt) {
     result.status = Status::failure("retry.attempt_limit_reached");
     return result;
   }
+  if (!impl_->may_run_again(stored.operation)) {
+    result.rejection = RetryRejection::kOperationNotRetryable;
+    result.status = Status::failure("retry.operation_superseded",
+                                    "another attempt of this operation is in flight, has "
+                                    "succeeded or may have had an effect");
+    return result;
+  }
+  // The plan is taken, not copied: of two concurrent retries only one may plan.
   ExecutionPlan previous_plan;
-  if (!impl_->find_plan(attempt, previous_plan)) {
+  if (!impl_->take_plan(attempt, false, previous_plan)) {
     result.rejection = RetryRejection::kPolicyDisallowsRetry;
     result.status = Status::failure("retry.plan_not_retained");
+    return result;
+  }
+  if (!previous_plan.request.retry.allowed) {
+    impl_->return_plan(std::move(previous_plan));
+    result.rejection = RetryRejection::kOperationNotRetryable;
+    result.status = Status::failure("retry.request_disallows_retry");
     return result;
   }
 
@@ -1341,6 +1639,7 @@ RetryResult Scheduler::retry(ExecutionAttemptId attempt) {
   context.restrict_types = {previous_plan.domain_type};
   PlanResult planned = impl_->plan_internal(context);
   if (!planned.planned) {
+    impl_->return_plan(std::move(previous_plan));
     result.rejection = RetryRejection::kDomainUnavailable;
     result.status = planned.status;
     return result;
@@ -1363,6 +1662,18 @@ FallbackResult Scheduler::fallback(const ExecutionPlan& plan, FailureKind trigge
   if (!active_policy.fallback.enabled) {
     result.rejection = FallbackRejection::kPolicyDisallowsFallback;
     result.status = Status::failure("fallback.policy_disabled");
+    return result;
+  }
+  if (!plan.request.fallback_allowed) {
+    result.rejection = FallbackRejection::kPolicyDisallowsFallback;
+    result.status = Status::failure("fallback.request_disallows_fallback");
+    return result;
+  }
+  if (!impl_->may_run_again(plan.operation)) {
+    result.rejection = FallbackRejection::kOriginalAttemptStillAuthoritative;
+    result.status = Status::failure("fallback.original_still_authoritative",
+                                    "an attempt of this operation is in flight, has succeeded or "
+                                    "may have had an effect that must not be repeated");
     return result;
   }
   const std::uint32_t next_depth = plan.fallback_depth + 1;
@@ -1490,11 +1801,8 @@ CancellationResult Scheduler::cancel(ExecutionAttemptId attempt) {
       result.status = cancelled;
       return result;
     }
-    if (stored.reservation.valid()) {
-      const Status released = impl_->reservations.release(stored.reservation, "cancelled");
-      (void)released;
-    }
-    impl_->erase_plan(attempt);
+    impl_->close_reservation(stored.reservation, "cancelled");
+    impl_->retire_plan(attempt);
     result.cancelled = true;
     result.state = AttemptState::kCancelled;
     result.resolution = crossed ? AttemptResolution::kCancelledAmbiguous
@@ -1504,17 +1812,13 @@ CancellationResult Scheduler::cancel(ExecutionAttemptId attempt) {
   }
 
   ExecutionPlan pending;
-  if (impl_->find_plan(attempt, pending)) {
-    if (pending.state != PlanState::kCreated && pending.state != PlanState::kReserved) {
-      result.state = AttemptState::kDispatched;
-      result.status = Status::failure("plan.consumed");
-      return result;
-    }
-    if (pending.reservation.valid()) {
-      Status closed = impl_->reservations.rollback(pending.reservation, "plan cancelled");
-      if (!closed) closed = impl_->reservations.release(pending.reservation, "plan cancelled");
-      (void)closed;
-    }
+  if (impl_->plan_standing(attempt) == Impl::PlanStanding::kConsumed) {
+    result.state = AttemptState::kDispatched;
+    result.status = Status::failure("plan.consumed");
+    return result;
+  }
+  if (impl_->take_plan(attempt, true, pending)) {
+    impl_->close_reservation(pending.reservation, "plan cancelled");
     impl_->retire_plan(attempt);
     result.cancelled = true;
     result.state = AttemptState::kCancelled;
@@ -1533,56 +1837,18 @@ Status Scheduler::fence_domain(ExecutionDomainId domain, std::string_view reason
   const Status fenced = impl_->domains.fence(domain, reason);
   if (!fenced) return fenced;
   impl_->reservations.invalidate_domain(domain, reason);
-  for (const ExecutionAttempt& attempt : impl_->attempts.list_live()) {
-    if (attempt.domain != domain) continue;
-    const bool may_have_effect =
-        attempt.state == AttemptState::kDispatched || attempt.state == AttemptState::kDispatching;
-    if (may_have_effect) {
-      const Status status = impl_->attempts.mark_ambiguous(attempt.id, reason);
-      (void)status;
-    } else {
-      const Status status = impl_->attempts.mark_fenced(attempt.id, false, reason);
-      (void)status;
-    }
-    impl_->erase_plan(attempt.id);
-  }
-  if (impl_->options.enable_persistence && impl_->options.persist_on_mutation) {
-    const Status saved = save_state();
-    (void)saved;
-  }
-  return Status::success();
+  impl_->withdraw_attempts(
+      [domain](const ExecutionAttempt& attempt) { return attempt.domain == domain; },
+      std::string(reason));
+  // The fence holds either way; a caller is told when it would not survive a restart.
+  return persist_mutation();
 }
 
 Status Scheduler::fence_worker_boot(WorkerBootId boot, std::string_view reason) {
   const Status fenced = impl_->workers.fence_boot(boot, reason);
   if (!fenced) return fenced;
-  const std::size_t affected = impl_->domains.fence_worker_boot(boot, reason);
-  for (const ExecutionDomainRecord& domain : impl_->domains.all()) {
-    if (domain.worker_boot == boot) impl_->reservations.invalidate_domain(domain.id, reason);
-  }
-  for (const ExecutionAttempt& attempt : impl_->attempts.list_live()) {
-    if (attempt.worker_boot != boot) continue;
-    const bool may_have_effect =
-        attempt.state == AttemptState::kDispatched || attempt.state == AttemptState::kDispatching;
-    if (may_have_effect) {
-      const Status status = impl_->attempts.mark_ambiguous(
-          attempt.id, std::string("worker incarnation fenced: ") + std::string(reason));
-      (void)status;
-    } else {
-      const Status status = impl_->attempts.mark_fenced(
-          attempt.id, false, std::string("worker incarnation fenced: ") + std::string(reason));
-      (void)status;
-    }
-    impl_->erase_plan(attempt.id);
-  }
-  log_write(LogLevel::kInfo, "scheduler",
-            "fenced worker boot " + format_id(boot.value()) + " affecting " +
-                std::to_string(affected) + " domain(s)");
-  if (impl_->options.enable_persistence && impl_->options.persist_on_mutation) {
-    const Status saved = save_state();
-    (void)saved;
-  }
-  return Status::success();
+  impl_->withdraw_boot(boot, reason);
+  return persist_mutation();
 }
 
 Status Scheduler::withdraw_evidence(ExecutionDomainId domain, std::string_view reason) {
@@ -1590,8 +1856,13 @@ Status Scheduler::withdraw_evidence(ExecutionDomainId domain, std::string_view r
 }
 
 Status Scheduler::remove_domain(ExecutionDomainId domain) {
+  const Status removed = impl_->domains.remove(domain);
+  if (!removed) return removed;
   impl_->reservations.invalidate_domain(domain, "domain removed");
-  return impl_->domains.remove(domain);
+  // The identity may be registered again without capacity; it must not inherit any.
+  const Status cleared = impl_->reservations.set_capacity(domain, CapacityVector{});
+  (void)cleared;
+  return persist_mutation();
 }
 
 // ---------------------------------------------------------------------------
@@ -1835,20 +2106,32 @@ Status Scheduler::save_state_to(std::string_view path) {
   state.generation = PersistenceGeneration(
       impl_->persisted_generation.published() ? impl_->persisted_generation.value() + 1 : 1);
   state.last_epoch = impl_->epoch;
-  state.policy_generation = policy_generation();
   state.policy = impl_->policy_copy();
+  state.policy_generation = state.policy.generation;
   state.has_policy = true;
+  state.domains = impl_->domains.all();
+  state.fenced_boots = impl_->workers.fenced_boots();
+  std::vector<ExecutionAttempt> records =
+      impl_->attempts.list(std::numeric_limits<std::size_t>::max());
+  // Read after the records, so that no record carries an identity above its counter.
   state.counters[kCounterOperation] = impl_->operation_counter.load();
   state.counters[kCounterPlanSequence] = impl_->plan_sequence.load();
   state.counters[kCounterDispatch] = impl_->dispatch_counter.load();
   state.counters[kCounterSnapshot] = impl_->snapshot_counter.load();
   state.counters[kCounterDomain] = impl_->domain_counter.load();
-  state.domains = impl_->domains.all();
-  state.fenced_boots = impl_->workers.fenced_boots();
-
-  for (const ExecutionAttempt& attempt :
-       impl_->attempts.list(impl_->limits.max_historical_attempts)) {
-    ExecutionAttempt record = attempt;
+  if (records.size() > kMaxPersistedAttempts) {
+    // Work in flight first, then the most recent dispatches. Attempt identities are not
+    // in order of age: their high bits name a shard.
+    std::sort(records.begin(), records.end(),
+              [](const ExecutionAttempt& a, const ExecutionAttempt& b) {
+                const bool a_live = !is_terminal_attempt(a.state);
+                const bool b_live = !is_terminal_attempt(b.state);
+                if (a_live != b_live) return a_live;
+                return a.dispatch > b.dispatch;
+              });
+    records.resize(kMaxPersistedAttempts);
+  }
+  for (ExecutionAttempt& record : records) {
     if (!is_terminal_attempt(record.state)) {
       // In-flight work is never persisted as authoritative. It is recorded as
       // ambiguous when it may have taken effect, and as fenced otherwise.
@@ -1878,17 +2161,40 @@ Status Scheduler::load_state_from(std::string_view path) {
   if (!store.exists()) return Status::failure("state.missing", std::string(path));
   Checked<PersistedState> loaded = store.load();
   if (!loaded.ok()) return Status::failure(loaded.status.code, loaded.status.message);
-  const PersistedState state = loaded.value;
+  PersistedState state = std::move(loaded.value);
+  // Oldest first, which is the order in which settled records make room for newer ones.
+  std::sort(state.attempts.begin(), state.attempts.end(),
+            [](const ExecutionAttempt& a, const ExecutionAttempt& b) {
+              return a.dispatch != b.dispatch ? a.dispatch < b.dispatch : a.id < b.id;
+            });
 
   // Phase one: validate the whole durable state against the live runtime before a
   // single value is applied. A refused load must leave the runtime unchanged.
+  std::size_t new_domains = 0;
+  std::unordered_set<std::string> names;
   for (const ExecutionDomainRecord& domain : state.domains) {
     ExecutionDomainRecord existing;
-    if (impl_->domains.get(domain.id, existing) &&
-        existing.generation.value() > domain.generation.value()) {
+    if (!impl_->domains.get(domain.id, existing)) {
+      ++new_domains;
+    } else if (existing.generation.value() > domain.generation.value()) {
       return Status::failure("state.generation_rollback",
                              "durable domain generation is below the live generation");
     }
+    const auto name_owner = impl_->domains.find_by_name(domain.name);
+    if (!names.insert(domain.name).second ||
+        (name_owner.has_value() && name_owner->id != domain.id)) {
+      return Status::failure("state.domain_name_conflict", domain.name);
+    }
+    if (!impl_->reservations.covers_outstanding(domain.id, domain.capacity)) {
+      return Status::failure("state.capacity_below_outstanding", domain.name);
+    }
+  }
+  const std::size_t max_domains =
+      impl_->limits.max_domains == 0 ? kMaxExecutionDomains
+                                     : std::min(impl_->limits.max_domains, kMaxExecutionDomains);
+  if (impl_->domains.size() + new_domains > max_domains) {
+    return Status::failure("state.domain_limit",
+                           "the durable state holds more domains than the configured bound");
   }
   for (const ExecutionAttempt& attempt : state.attempts) {
     ExecutionAttempt existing;
@@ -1943,7 +2249,8 @@ Status Scheduler::load_state_from(std::string_view path) {
   }
 
   impl_->persisted_generation = state.generation;
-  impl_->epoch = state.last_epoch;
+  // Never backwards: a running coordinator would accept its predecessors' traffic again.
+  impl_->epoch = std::max(impl_->epoch, state.last_epoch);
   impl_->operation_counter.store(
       std::max(impl_->operation_counter.load(), state.counters[kCounterOperation]));
   impl_->plan_sequence.store(

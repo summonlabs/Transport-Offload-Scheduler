@@ -11,6 +11,8 @@ foreach(test_source ${TOS_TEST_SOURCES})
   target_link_libraries(${test_name} PRIVATE transport_offload_scheduler)
   target_compile_options(${test_name} PRIVATE ${TOS_WARNING_FLAGS})
   add_test(NAME ${test_name} COMMAND ${test_name})
+  # Suites run side by side and write files: each one has a folder of its own.
+  file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/work/${test_name})
   set_tests_properties(${test_name} PROPERTIES
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/work/${test_name})
 endforeach()

@@ -92,7 +92,7 @@ TOS_TEST(fallback_after_pre_dispatch_staleness) {
   TOS_CHECK_MSG(planned.explanation.selected_domain_type == ExecutionDomainType::kDpu,
                 std::string("selected ") +
                     std::string(to_string(planned.explanation.selected_domain_type)));
-  const WorkerBootId dpu_boot = planned.plan.binding.worker_boot;
+  TOS_CHECK(planned.plan.binding.worker_boot.valid());
   const ExecutionAttemptGeneration original_generation = planned.plan.attempt_generation;
 
   // The domain disappears after planning but before dispatch.

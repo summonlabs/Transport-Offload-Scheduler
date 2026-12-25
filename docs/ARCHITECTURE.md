@@ -100,7 +100,7 @@ callback while a shard is locked.
 A single-mutex registry of current boot identities per worker, boot ownership, the fenced set and
 labels. `register_boot` rejects a fenced boot, rejects a boot already owned by another worker,
 and - when a worker registers a *new* incarnation - fences the previous one. The fenced set is
-bounded (`max_fenced`, 4096) and trimmed deterministically by ascending value.
+bounded (`SchedulerLimits::max_fenced_boots`, 4096) and drops its oldest fence first.
 `current_boot`, `fenced_boots`, `live_boots` and `tracked_workers` are the read side.
 
 ### 1.6 Planner and ranking (`include/tos/core/planner.hpp`, `include/tos/core/ranking.hpp`, `src/core/planner.cpp`, `src/core/ranking.cpp`)
@@ -193,13 +193,14 @@ the code below copies state out of a critical section before acting on it.
 
 How the doctrine is realised, by mechanism:
 
-- **Copy-out on read.** `policy_copy()`, `channel_copy()`, `find_plan()`, `store_plan()`,
-  `erase_plan()`, `retire_plan()`, `plan_retired()`, `plan_count()` each take one lock, copy or
+- **Copy-out on read.** `policy_copy()`, `channel_copy()`, `store_new_plan()`, `update_plan()`,
+  `claim_plan()`, `take_plan()`, `retire_plan()` and `plan_standing()` each take one lock, copy or
   mutate, and release before returning. `DomainRegistry` readers return value copies.
-- **Nested acquisition is forward-only.** The only nested case in the scheduler is
-  `plan_internal` holding `registry_mutex` (1) across hard eligibility, inside which
-  `WorkerAuthority::is_current` (5) and `ReservationLedger::has_capacity` (6) are called. Neither
-  component calls back into the scheduler, so the order cannot invert.
+- **Nested acquisition is forward-only.** `plan_internal` holds `registry_mutex` (1) across hard
+  eligibility, inside which `WorkerAuthority::is_current` (5) and `ReservationLedger::has_capacity`
+  (6) are called, and `DomainRegistry::upsert` (4) asks `WorkerAuthority::fenced_boot_id` (5) so that
+  a fenced incarnation cannot take a domain back. No component calls back into the scheduler, so the
+  order cannot invert.
 - **No lock across I/O, callbacks or threads.** Dispatch (`channel->send`), cancellation
   (`channel->request_cancel`), interleaving hooks (`fire`), persistence (`StateStore::save` /
   `load`) and channel shutdown (`channel->shutdown`) are all called with no scheduler lock held.
@@ -241,7 +242,7 @@ instead of wrapping, because a wrapping counter could re-authorize stale state.
 | `CompatibilityGeneration` | `binding.compatibility_generation` | `publish_compatibility`, incarnation change | checked when `freshness.compatibility` (default true) |
 | `IsolationPolicyGeneration` | `binding.isolation_generation` | the policy itself | checked when `freshness.isolation` (default false) |
 | `EvidenceGeneration` | `binding.evidence_generation` | the publisher (load evidence, capability evidence) | checked when `freshness.evidence` (default true) |
-| `CoordinatorEpoch` | `binding.coordinator_epoch` | every `Scheduler::start()`: `max(initial_epoch, persisted epoch) + 1` | **always** - and `Scheduler::complete()` rejects a foreign epoch before touching any state |
+| `CoordinatorEpoch` | `binding.coordinator_epoch` | every `Scheduler::start()`: `max(initial_epoch, persisted epoch, own previous epoch) + 1`, saved before it is used | **always** - and `Scheduler::complete()` rejects a foreign epoch before touching any state |
 | `ExecutionAttemptGeneration` | `binding.attempt_generation`, `registration.generation`, `submission.generation` | `allocate_generation(operation)`, strictly increasing per operation | `CompletionRejection::kAttemptGenerationMismatch`; `register_attempt` refuses a regression with `attempt.generation_regression` |
 | `SnapshotGeneration` | `DecisionExplanation::snapshot`, reports | every `snapshot()` / `reconcile()` | identifies the state a decision or report was taken from |
 | `PersistenceGeneration` | `PersistedState::generation` | every successful `save_state_to` | identifies the state-file revision; a refused load reports `state.generation_rollback` when a *durable domain* generation is below the live one |
@@ -293,13 +294,15 @@ Failure reports are the exception that proves the rule: `Scheduler::report_failu
 attempt but keeps the plan of record, because retry re-runs eligibility from the request the plan
 carries. Only supersession (retry, cancellation) retires it.
 
-Storage: the plan of record is stored on creation, on reserve, on revalidation failure and on
-dispatch, keyed by attempt identity. It is erased on a committed completion, on cancellation and when
-its domain or worker incarnation is fenced (`erase_plan`), and it is *retained* after a failure
-report - deliberately, so that `retry()` can re-run eligibility from the request the plan carries.
-It is retired (`retire_plan`, which erases the stored plan and remembers the attempt as retired) when
-`retry()` or a cancellation supersedes it. Cap: `SchedulerLimits::max_pending_plans` (65536),
-enforced in `plan_internal` with `SelectionOutcome::kDeferred`.
+Storage: the plan of record is stored on creation and updated on reserve and on dispatch, keyed by
+attempt identity. It decides, not a caller's copy: `reserve()` and `dispatch()` refuse a copy whose
+plan of record was cancelled, dispatched or already reserved. It is retired (`retire_plan`, which
+erases the stored plan and remembers the attempt as retired) on a completion, on an unknown outcome,
+on cancellation, when dispatch refuses it, when a retry supersedes it and when its domain or worker
+incarnation is fenced. After a definitive failure it is *retained* - deliberately, so that `retry()`
+can re-run eligibility from the request the plan carries. Cap: `SchedulerLimits::max_pending_plans`
+(65536), enforced in `plan_internal` with `SelectionOutcome::kDeferred`; plans retained only for a
+retry make room for new ones, oldest first.
 
 ### 4.2 Reservation (`ReservationState`, `include/tos/core/reservation.hpp`)
 
@@ -363,8 +366,7 @@ consults, and it is never optimistic: an ambiguous resolution blocks automatic r
         +-- fence_boot(boot) ---------------------> [ fenced ]
         +-- worker session closes -----------------> [ fenced ]   (coordinator)
         +-- recovered from durable state ----------> [ fenced ]   (requires re-registration)
-        +-- (note) the fenced set is trimmed at its bound when a boot registers,
-            dropping the lowest values deterministically
+        +-- (note) at its bound the fenced set forgets the oldest fence
 ```
 
 A fenced boot can never be current again: `is_current` requires membership in `current` *and*
@@ -375,10 +377,10 @@ session ends.
 
 ```text
   Scheduler::start()
-     base = max(options.initial_epoch, persisted_epoch_if_published)
-     epoch = base + 1                                       --> new incarnation
+     base = max(options.initial_epoch, persisted_epoch, own previous epoch)
+     epoch = base + 1, saved before it is used              --> new incarnation
   load_state_from()
-     epoch = persisted last_epoch                           --> restored, then advanced by the next start()
+     epoch = max(epoch, persisted last_epoch)               --> restored, then advanced by the next start()
   complete(submission)
      submission.coordinator_epoch != epoch  -> kStaleCoordinatorEpoch, state untouched
   heartbeat / failure report with another epoch -> session closed / rejected
@@ -441,5 +443,4 @@ is no window in which a decision can silently become a different decision.
 4. `include/tos/core/authority.hpp` - what makes a plan legal, and what invalidates it.
 5. `include/tos/core/ranking.hpp` - the factor model and the total order.
 6. `src/core/scheduler.cpp` - the locking doctrine and the whole decision path.
-7. `docs/DEADLOCK_AUDIT.md` - the concurrency audit, including the one hazard that is *not*
-   proven safe.
+7. `docs/DEADLOCK_AUDIT.md` - the concurrency audit.

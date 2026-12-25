@@ -87,7 +87,9 @@ class Scheduler {
   [[nodiscard]] Status register_domain(const ExecutionDomainRecord& record);
   [[nodiscard]] Checked<DomainUpdateResult> update_domain(const ExecutionDomainRecord& record);
   [[nodiscard]] Status publish_capability(const CapabilityRecord& capability);
-  [[nodiscard]] Status publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load);
+  /// A named publisher must be the incarnation that owns the domain.
+  [[nodiscard]] Status publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load,
+                                    WorkerBootId publisher = {});
   [[nodiscard]] Status publish_locality(ExecutionDomainId domain, const DomainLocality& locality);
   [[nodiscard]] Status publish_topology(ExecutionDomainId domain, const DomainTopology& topology);
   [[nodiscard]] Status publish_compatibility(ExecutionDomainId domain,
@@ -143,6 +145,9 @@ class Scheduler {
   [[nodiscard]] std::shared_ptr<IDispatchChannel> dispatch_channel() const;
 
  private:
+  /// Checkpoint after a structural change when persist_on_mutation asks for it.
+  [[nodiscard]] Status persist_mutation();
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

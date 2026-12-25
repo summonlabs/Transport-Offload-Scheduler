@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -64,33 +65,74 @@ struct AttemptLedger::Impl {
   std::atomic<std::uint64_t> allocation_counter{0};
   std::atomic<std::uint64_t> conflicting_duplicates{0};
   std::atomic<std::uint64_t> duplicate_replays{0};
-  std::size_t max_attempts{kMaxLiveAttempts + kMaxHistoricalAttempts};
   std::atomic<std::uint64_t> total_registered{0};
+
+  std::atomic<std::uint64_t> live{0};
+  std::atomic<std::uint64_t> max_live{kMaxLiveAttempts};
+  std::mutex history_mutex;             ///< taken with no shard lock held
+  std::deque<std::uint64_t> history;    ///< settled attempts, oldest first
+  std::size_t max_historical{kMaxHistoricalAttempts};
+
+  /// Drop the oldest settled records beyond a bound. The caller holds history_mutex.
+  std::size_t trim_history(std::size_t keep) {
+    std::size_t removed = 0;
+    while (history.size() > keep) {
+      const ExecutionAttemptId id(history.front());
+      history.pop_front();
+      const std::size_t index = shard_for_id(id);
+      if (index >= shard_count) continue;
+      Shard& shard = *shards[index];
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      removed += shard.attempts.erase(id.value());
+    }
+    return removed;
+  }
+
+  void add_history(ExecutionAttemptId id) {
+    std::lock_guard<std::mutex> lock(history_mutex);
+    history.push_back(id.value());
+    (void)trim_history(max_historical);
+  }
+
+  /// Account for an attempt that has just reached a terminal state.
+  void settled(ExecutionAttemptId id) {
+    live.fetch_sub(1);
+    add_history(id);
+  }
 
   /// Shared transition helper for the terminal marking operations.
   Status transition(ExecutionAttemptId id, AttemptState state, AttemptResolution resolution,
-                    FailureKind failure, std::string_view detail, bool require_live) {
+                    FailureKind failure, std::string_view detail) {
     const std::size_t index = shard_for_id(id);
     if (index >= shard_count) return Status::failure("attempt.not_found");
-    Shard& shard = *shards[index];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    const auto found = shard.attempts.find(id.value());
-    if (found == shard.attempts.end()) return Status::failure("attempt.not_found");
-    ExecutionAttempt& attempt = found->second;
-    if (attempt.completion_committed) return Status::failure("attempt.already_completed");
-    if (require_live && is_terminal(attempt.state)) {
-      return Status::failure("attempt.already_terminal");
+    {
+      Shard& shard = *shards[index];
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      const auto found = shard.attempts.find(id.value());
+      if (found == shard.attempts.end()) return Status::failure("attempt.not_found");
+      ExecutionAttempt& attempt = found->second;
+      if (attempt.completion_committed) return Status::failure("attempt.already_completed");
+      if (is_terminal(attempt.state)) return Status::failure("attempt.already_terminal");
+      attempt.state = state;
+      attempt.resolution = resolution;
+      if (failure != FailureKind::kNone) attempt.failure = failure;
+      attempt.close_reason = bounded_text(detail);
     }
-    attempt.state = state;
-    attempt.resolution = resolution;
-    if (failure != FailureKind::kNone) attempt.failure = failure;
-    attempt.close_reason = bounded_text(detail);
+    settled(id);
     return Status::success();
   }
 };
 
 AttemptLedger::AttemptLedger(std::size_t shard_count) : impl_(std::make_unique<Impl>(shard_count)) {}
 AttemptLedger::~AttemptLedger() = default;
+
+void AttemptLedger::set_limits(std::size_t max_live, std::size_t max_historical) {
+  impl_->max_live.store(max_live == 0 ? kMaxLiveAttempts : max_live);
+  std::lock_guard<std::mutex> lock(impl_->history_mutex);
+  impl_->max_historical = max_historical == 0 ? kMaxHistoricalAttempts : max_historical;
+  (void)impl_->trim_history(impl_->max_historical);
+}
+
 
 ExecutionAttemptId AttemptLedger::allocate_id() {
   const std::uint64_t sequence = impl_->allocation_counter.fetch_add(1, std::memory_order_relaxed);
@@ -125,7 +167,8 @@ Status AttemptLedger::register_attempt(const AttemptRegistration& registration) 
   if (shard.attempts.count(registration.id.value()) != 0U) {
     return Status::failure("attempt.duplicate_identity");
   }
-  if (shard.attempts.size() >= impl_->max_attempts) {
+  if (impl_->live.fetch_add(1) >= impl_->max_live.load()) {
+    impl_->live.fetch_sub(1);
     return Status::failure("attempt.limit_reached");
   }
   ExecutionAttempt attempt;
@@ -173,12 +216,12 @@ Status AttemptLedger::mark_dispatched(ExecutionAttemptId id, DispatchId dispatch
 
 Status AttemptLedger::mark_failed(ExecutionAttemptId id, FailureKind kind, std::string_view detail) {
   return impl_->transition(id, AttemptState::kFailed, AttemptResolution::kAuthoritativeFailure, kind,
-                           detail, true);
+                           detail);
 }
 
 Status AttemptLedger::mark_ambiguous(ExecutionAttemptId id, std::string_view detail) {
   return impl_->transition(id, AttemptState::kOutcomeUnknown, AttemptResolution::kAmbiguous,
-                           FailureKind::kAmbiguousOutcome, detail, true);
+                           FailureKind::kAmbiguousOutcome, detail);
 }
 
 Status AttemptLedger::mark_cancelled(ExecutionAttemptId id, bool crossed_dispatch_boundary,
@@ -186,8 +229,8 @@ Status AttemptLedger::mark_cancelled(ExecutionAttemptId id, bool crossed_dispatc
   const AttemptResolution resolution = crossed_dispatch_boundary
                                            ? AttemptResolution::kCancelledAmbiguous
                                            : AttemptResolution::kCancelledBeforeDispatch;
-  return impl_->transition(id, AttemptState::kCancelled, resolution, FailureKind::kCancelled, detail,
-                           true);
+  return impl_->transition(id, AttemptState::kCancelled, resolution, FailureKind::kCancelled,
+                           detail);
 }
 
 Status AttemptLedger::mark_fenced(ExecutionAttemptId id, bool may_have_effect,
@@ -196,12 +239,12 @@ Status AttemptLedger::mark_fenced(ExecutionAttemptId id, bool may_have_effect,
       may_have_effect ? AttemptResolution::kFencedMayHaveEffect : AttemptResolution::kFencedNoEffect;
   return impl_->transition(id, AttemptState::kFenced, resolution,
                            may_have_effect ? FailureKind::kAmbiguousOutcome : FailureKind::kWorkerDeath,
-                           detail, true);
+                           detail);
 }
 
 Status AttemptLedger::mark_rejected_stale(ExecutionAttemptId id, std::string_view detail) {
   return impl_->transition(id, AttemptState::kRejectedStale, AttemptResolution::kNone,
-                           FailureKind::kPreDispatchRejection, detail, false);
+                           FailureKind::kPreDispatchRejection, detail);
 }
 
 CompletionOutcome AttemptLedger::commit_completion(const CompletionSubmission& submission,
@@ -213,7 +256,7 @@ CompletionOutcome AttemptLedger::commit_completion(const CompletionSubmission& s
     return outcome;
   }
   Impl::Shard& shard = *impl_->shards[index];
-  std::lock_guard<std::mutex> lock(shard.mutex);
+  std::unique_lock<std::mutex> lock(shard.mutex);
   const auto found = shard.attempts.find(submission.attempt.value());
   if (found == shard.attempts.end()) {
     outcome.rejection = CompletionRejection::kUnknownAttempt;
@@ -230,7 +273,7 @@ CompletionOutcome AttemptLedger::commit_completion(const CompletionSubmission& s
     outcome.rejection = CompletionRejection::kDispatchIdMismatch;
     return outcome;
   }
-  if (submission.worker.valid() && attempt.worker.valid() && submission.worker != attempt.worker) {
+  if (submission.worker != attempt.worker) {
     outcome.rejection = CompletionRejection::kStaleWorkerBoot;
     return outcome;
   }
@@ -246,9 +289,7 @@ CompletionOutcome AttemptLedger::commit_completion(const CompletionSubmission& s
     outcome.rejection = CompletionRejection::kStaleDomainGeneration;
     return outcome;
   }
-  if (submission.capability_generation.published() &&
-      attempt.capability_generation.published() &&
-      submission.capability_generation != attempt.capability_generation) {
+  if (submission.capability_generation != attempt.capability_generation) {
     outcome.rejection = CompletionRejection::kStaleCapabilityGeneration;
     return outcome;
   }
@@ -298,10 +339,25 @@ CompletionOutcome AttemptLedger::commit_completion(const CompletionSubmission& s
     return outcome;
   }
 
+  if (!submission.result.success && submission.result.failure == FailureKind::kAmbiguousOutcome) {
+    // The executor cannot say whether the effect happened. That is not a definitive
+    // failure: recording one would let the operation be replayed.
+    attempt.state = AttemptState::kOutcomeUnknown;
+    attempt.resolution = AttemptResolution::kAmbiguous;
+    attempt.failure = FailureKind::kAmbiguousOutcome;
+    attempt.close_reason = bounded_text(submission.result.backend_detail);
+    outcome.rejection = CompletionRejection::kAccepted;
+    outcome.attempt = attempt;
+    lock.unlock();
+    impl_->settled(submission.attempt);
+    return outcome;
+  }
+
   attempt.state = submission.result.success ? AttemptState::kCompleted : AttemptState::kFailed;
   attempt.resolution = submission.result.success ? AttemptResolution::kAuthoritativeSuccess
                                                  : AttemptResolution::kAuthoritativeFailure;
   attempt.result = submission.result;
+  attempt.result.backend_detail = bounded_text(submission.result.backend_detail);
   attempt.completion_committed = true;
   // The executor's taxonomy is preserved: retry policy distinguishes a backend
   // rejection from an execution failure, so collapsing them would deny legal retries.
@@ -314,6 +370,8 @@ CompletionOutcome AttemptLedger::commit_completion(const CompletionSubmission& s
   outcome.rejection = CompletionRejection::kAccepted;
   outcome.committed = true;
   outcome.attempt = attempt;
+  lock.unlock();
+  impl_->settled(submission.attempt);
   return outcome;
 }
 
@@ -430,27 +488,8 @@ AttemptAudit AttemptLedger::audit() const {
 }
 
 std::size_t AttemptLedger::prune_history(std::size_t keep) {
-  std::vector<ExecutionAttempt> terminal;
-  for (const auto& shard_ptr : impl_->shards) {
-    Impl::Shard& shard = *shard_ptr;
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    for (const auto& entry : shard.attempts) {
-      if (is_terminal(entry.second.state)) terminal.push_back(entry.second);
-    }
-  }
-  if (terminal.size() <= keep) return 0;
-  std::sort(terminal.begin(), terminal.end(),
-            [](const ExecutionAttempt& a, const ExecutionAttempt& b) { return a.id < b.id; });
-  const std::size_t excess = terminal.size() - keep;
-  std::size_t removed = 0;
-  for (std::size_t i = 0; i < excess; ++i) {
-    const std::size_t index = impl_->shard_for_id(terminal[i].id);
-    if (index >= impl_->shard_count) continue;
-    Impl::Shard& shard = *impl_->shards[index];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    removed += shard.attempts.erase(terminal[i].id.value());
-  }
-  return removed;
+  std::lock_guard<std::mutex> lock(impl_->history_mutex);
+  return impl_->trim_history(keep);
 }
 
 Status AttemptLedger::restore_attempt(const ExecutionAttempt& attempt) {
@@ -476,18 +515,18 @@ Status AttemptLedger::restore_attempt(const ExecutionAttempt& attempt) {
     if (shard.attempts.count(attempt.id.value()) != 0U) {
       return Status::failure("attempt.duplicate_identity");
     }
-    if (shard.attempts.size() >= impl_->max_attempts) {
-      return Status::failure("attempt.limit_reached");
-    }
     shard.attempts[attempt.id.value()] = attempt;
     const std::uint64_t counter = attempt.id.value() & ((1ULL << kShardShift) - 1ULL);
     if (counter > shard.counter) shard.counter = counter;
   }
-  const std::size_t op_index = impl_->operation_shard(attempt.operation);
-  Impl::OperationShard& op_shard = *impl_->operation_shards[op_index];
-  std::lock_guard<std::mutex> op_lock(op_shard.mutex);
-  std::uint64_t& highest = op_shard.highest_generation[attempt.operation.value()];
-  if (attempt.generation.value() > highest) highest = attempt.generation.value();
+  {
+    const std::size_t op_index = impl_->operation_shard(attempt.operation);
+    Impl::OperationShard& op_shard = *impl_->operation_shards[op_index];
+    std::lock_guard<std::mutex> op_lock(op_shard.mutex);
+    std::uint64_t& highest = op_shard.highest_generation[attempt.operation.value()];
+    if (attempt.generation.value() > highest) highest = attempt.generation.value();
+  }
+  impl_->add_history(attempt.id);
   return Status::success();
 }
 

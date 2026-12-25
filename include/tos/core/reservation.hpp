@@ -95,6 +95,11 @@ class ReservationLedger {
   /// than currently reserved fails rather than silently overcommitting.
   [[nodiscard]] Status set_capacity(ExecutionDomainId domain, const CapacityVector& capacity);
 
+  /// Bound the reservations held at once. A further acquire is refused by name.
+  void set_max_outstanding(std::size_t maximum) noexcept;
+  /// Whether a capacity still covers what is reserved and committed on a domain.
+  [[nodiscard]] bool covers_outstanding(ExecutionDomainId domain,
+                                        const CapacityVector& capacity) const;
   /// Acquire all-or-nothing. On failure nothing is retained.
   [[nodiscard]] Checked<ReservationId> acquire(const ReservationRequest& request);
 

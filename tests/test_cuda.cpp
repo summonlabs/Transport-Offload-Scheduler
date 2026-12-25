@@ -322,3 +322,27 @@ TOS_TEST(cuda_backend_executes_crc32c_on_a_real_device_and_frees_every_allocatio
             << " kernel_launches=" << CudaBackend::kernel_launches()
             << " device_bytes_copied=" << CudaBackend::device_bytes_copied() << std::endl;
 }
+
+// Two backends share the process's device context: the first one to shut down must not take
+// the device away from the other.
+TOS_TEST(cuda_backends_share_the_device_until_the_last_one_leaves) {
+  if (!CudaBackend::available()) {
+    std::cout << "SKIP cuda: no device" << std::endl;
+    return;
+  }
+  CudaBackend::Options options;
+  options.domain_id = ExecutionDomainId(9111);
+  CudaBackend staying(options);
+  {
+    CudaBackend leaving(options);
+    TOS_CHECK(leaving.shutdown().ok);
+  }
+  ExecutionInvocation invocation;
+  invocation.domain = options.domain_id;
+  invocation.operation_class = opclass::checksum_crc32c();
+  invocation.input = tos_test::make_payload(4096, 7);
+  const ExecutionOutcome outcome = staying.execute(invocation);
+  TOS_CHECK_MSG(outcome.success, outcome.detail);
+  TOS_CHECK_EQ(outcome.result_digest,
+               static_cast<std::uint64_t>(crc32c(invocation.input.data(), invocation.input.size())));
+}

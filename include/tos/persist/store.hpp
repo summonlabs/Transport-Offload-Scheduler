@@ -59,7 +59,8 @@ class StateStore {
   [[nodiscard]] Status remove() const;
   [[nodiscard]] bool exists() const noexcept;
 
-  /// Canonical encoding. Identical logical state always produces identical bytes.
+  /// Canonical encoding. Identical logical state always produces identical bytes. Empty
+  /// when the state exceeds a bound of the format.
   [[nodiscard]] static std::vector<std::uint8_t> encode(const PersistedState& state);
   /// Full validation before any value is returned. Truncation, corruption, bad
   /// versions, duplicate identities, generation rollback and impossible lifecycles

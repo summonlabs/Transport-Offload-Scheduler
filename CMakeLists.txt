@@ -102,7 +102,7 @@ if(TOS_ENABLE_ASAN)
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(transport_offload_scheduler PRIVATE Threads::Threads)
+target_link_libraries(transport_offload_scheduler PUBLIC Threads::Threads)
 target_link_libraries(transport_offload_scheduler PUBLIC $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Windows>:iphlpapi>)
 
 set_target_properties(transport_offload_scheduler PROPERTIES
@@ -197,7 +197,7 @@ if(TOS_BUILD_EXAMPLES)
   file(GLOB TOS_EXAMPLE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp")
   foreach(example_source ${TOS_EXAMPLE_SOURCES})
     get_filename_component(example_name ${example_source} NAME_WE)
-    tos_add_tool(example_${example_name} ${example_source})
+    tos_add_tool(${example_name} ${example_source})  # the sources are named example_*.cpp
   endforeach()
 endif()
 

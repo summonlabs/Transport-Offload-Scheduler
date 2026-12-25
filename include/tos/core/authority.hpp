@@ -102,8 +102,13 @@ class WorkerAuthority {
   WorkerAuthority(const WorkerAuthority&) = delete;
   WorkerAuthority& operator=(const WorkerAuthority&) = delete;
 
-  /// Register a fresh worker incarnation. Rejects fenced or already-current boots.
-  [[nodiscard]] Status register_boot(WorkerId worker, WorkerBootId boot, std::string_view label);
+  /// Register a fresh worker incarnation. Rejects fenced or already-current boots. When it
+  /// supersedes an incarnation, that one is fenced and named in `replaced`: the caller must
+  /// withdraw what the superseded incarnation still owns.
+  [[nodiscard]] Status register_boot(WorkerId worker, WorkerBootId boot, std::string_view label,
+                                     WorkerBootId* replaced = nullptr);
+  /// Bound the fence set. The oldest fences are forgotten first when it is exceeded.
+  void set_max_fenced(std::size_t maximum);
 
   [[nodiscard]] bool is_current(WorkerId worker, WorkerBootId boot) const;
   [[nodiscard]] bool is_fenced(WorkerId worker, WorkerBootId boot) const;

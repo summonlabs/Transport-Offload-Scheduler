@@ -54,6 +54,7 @@ struct CapabilitySet {
   void canonicalize();
   [[nodiscard]] bool supports_operation(OperationClassId id) const noexcept;
   [[nodiscard]] bool memory_domain_supported(MemoryDomain value) const noexcept;
+  [[nodiscard]] friend bool operator==(const CapabilitySet&, const CapabilitySet&) = default;
 };
 
 /// Capability record as published by an execution domain, bound to a generation.

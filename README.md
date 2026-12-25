@@ -553,7 +553,8 @@ accounting (`test_reservation`), retry and fallback (`test_fallback_retry`), rea
 (`test_operation_cpu`), hardware honesty (`test_hardware_probe`), persistence and recovery
 (`test_persistence`, `test_recovery`), protocol adversarial input (`test_protocol_adversarial`),
 lifecycle and hard bounds (`test_lifecycle_limits`), real multi-process worker death
-(`test_multiprocess`), and forced-interleaving races (`test_races`). Interleaving is made
+(`test_multiprocess`), forced-interleaving races (`test_races`), and agreement between what is
+reported, stored and enforced (`test_contract`, `test_contract_network`). Interleaving is made
 reproducible by `IInterleavingHook`: the runtime exposes 19 named hook points (fired from 20 call
 sites) and every one of them fires with no internal lock held, so the race suite can force a specific
 ordering instead of relying on thread timing.
@@ -736,7 +737,8 @@ To dispatch and observe a completion, install a channel and a completion sink (s
 - **Bounded everything.** Domains (100000), operation classes (128), pending plans (65536),
   outstanding reservations (200000), live and historical attempts (200000 each), reported candidates
   (4096), snapshot history (16), fenced boot set (4096), frame size (1 MiB) and state file size
-  (64 MiB) are all bounded; reaching a bound is an explicit, named refusal, not growth.
+  (64 MiB) are all bounded; reaching a bound is an explicit, named refusal, not growth. Only settled
+  records (historical attempts, snapshot history, fenced boots) make room by dropping the oldest.
 - **The ledger and registry are in-memory.** Durability is an explicit or mutation-triggered
   checkpoint of structure (`persist_on_mutation`, on shutdown, or on demand) plus conservatively
   reclassified attempts; there is no write-ahead log and no exactly-once guarantee across a crash.
@@ -747,10 +749,6 @@ To dispatch and observe a completion, install a channel and a completion sink (s
   and states that its assertion "is expected to fail"; with the mapping in place that assertion
   passes, so the comment is out of date rather than the code being defective. The scheduler does not
   consume `link_speed_bps` at all, so scheduling decisions were never affected either way.
-- **The coordinator shutdown path joins session threads while holding the session registry mutex**,
-  and each session thread must take that same mutex to remove itself from the registry. The window is
-  narrow and the existing lifecycle test exercises the path, but this is a real lock-across-join
-  inversion rather than a proven-safe one; see `docs/DEADLOCK_AUDIT.md`, item 4.
 - **No telemetry, analytics or hidden reporting.** The runtime has no network client other than the
   coordinator/worker/client protocol it documents, and logging writes to `stderr` (or `stdout` for
   machine-readable readiness lines) only. No usage data leaves the process.

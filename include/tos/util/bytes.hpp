@@ -99,11 +99,12 @@ class ByteReader {
 
 [[nodiscard]] Checked<std::vector<std::uint8_t>> read_file_bytes(const std::string& path,
                                                                  std::size_t max_bytes);
-/// Write bytes to a temporary sibling file, flush, then atomically replace the
-/// destination. An interrupted write can never leave a partially applied file.
+/// Write bytes to a temporary sibling file, flush it to the device, then atomically
+/// replace the destination. An interrupted write can never leave a partially applied file.
 [[nodiscard]] Status write_file_atomic(const std::string& path,
                                        const std::vector<std::uint8_t>& bytes);
 [[nodiscard]] Status remove_file(const std::string& path);
+/// False only when the path definitely names nothing; a file that cannot be examined exists.
 [[nodiscard]] bool file_exists(const std::string& path) noexcept;
 [[nodiscard]] std::uint64_t file_size_bytes(const std::string& path) noexcept;
 

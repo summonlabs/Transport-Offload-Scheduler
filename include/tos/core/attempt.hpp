@@ -131,6 +131,11 @@ class AttemptLedger {
   AttemptLedger(const AttemptLedger&) = delete;
   AttemptLedger& operator=(const AttemptLedger&) = delete;
 
+  /// Bound the attempts in flight and the settled records kept for replay rejection. A
+  /// registration beyond the first is refused; the oldest settled record makes room at the
+  /// second. Zero selects the compiled-in bound.
+  void set_limits(std::size_t max_live, std::size_t max_historical);
+
   /// Allocate an attempt identity. The ledger owns the identity space so that
   /// sharding is an internal detail.
   [[nodiscard]] ExecutionAttemptId allocate_id();
@@ -155,7 +160,9 @@ class AttemptLedger {
                                    std::string_view detail);
   [[nodiscard]] Status mark_rejected_stale(ExecutionAttemptId id, std::string_view detail);
 
-  /// Completion authority. Validates every binding, then commits at most once.
+  /// Completion authority. Validates every binding, then commits at most once. A result
+  /// that reports an unknown outcome is accepted as exactly that: the attempt is closed as
+  /// ambiguous and nothing is committed.
   [[nodiscard]] CompletionOutcome commit_completion(const CompletionSubmission& submission,
                                                     bool allow_provenance_mismatch = false);
 
@@ -172,7 +179,7 @@ class AttemptLedger {
   [[nodiscard]] std::uint64_t live_count() const noexcept;
   [[nodiscard]] AttemptAudit audit() const;
 
-  /// Drop historical (terminal) records older than the retention bound.
+  /// Drop the oldest settled records until at most `keep` remain.
   std::size_t prune_history(std::size_t keep);
 
  private:

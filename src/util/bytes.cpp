@@ -9,6 +9,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace tos {
@@ -125,7 +129,7 @@ bool ByteReader::u16(std::uint16_t& out) {
 bool ByteReader::u32(std::uint32_t& out) {
   if (!ensure(4)) return false;
   std::uint32_t value = 0;
-  for (int i = 0; i < 4; ++i) value |= static_cast<std::uint32_t>(data_[offset_ + i]) << (8 * i);
+  for (std::size_t i = 0; i < 4; ++i) value |= static_cast<std::uint32_t>(data_[offset_ + i]) << (8 * i);
   offset_ += 4;
   out = value;
   return true;
@@ -134,7 +138,7 @@ bool ByteReader::u32(std::uint32_t& out) {
 bool ByteReader::u64(std::uint64_t& out) {
   if (!ensure(8)) return false;
   std::uint64_t value = 0;
-  for (int i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(data_[offset_ + i]) << (8 * i);
+  for (std::size_t i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(data_[offset_ + i]) << (8 * i);
   offset_ += 8;
   out = value;
   return true;
@@ -280,8 +284,10 @@ std::filesystem::path to_path(const std::string& text) {
 }  // namespace
 
 bool file_exists(const std::string& path) noexcept {
+  // Only a definite "not found" is absence. A file that cannot be examined exists: taking
+  // it for a missing one would start from nothing and then overwrite it.
   std::error_code ec;
-  return std::filesystem::exists(to_path(path), ec);
+  return std::filesystem::status(to_path(path), ec).type() != std::filesystem::file_type::not_found;
 }
 
 std::uint64_t file_size_bytes(const std::string& path) noexcept {
@@ -294,7 +300,10 @@ std::uint64_t file_size_bytes(const std::string& path) noexcept {
 Checked<std::vector<std::uint8_t>> read_file_bytes(const std::string& path, std::size_t max_bytes) {
   std::error_code ec;
   const auto size = std::filesystem::file_size(to_path(path), ec);
-  if (ec) return Checked<std::vector<std::uint8_t>>::bad("file.missing", path);
+  if (ec) {
+    return Checked<std::vector<std::uint8_t>>::bad(
+        file_exists(path) ? "file.unreadable" : "file.missing", path);
+  }
   if (size > max_bytes) return Checked<std::vector<std::uint8_t>>::bad("file.too_large", path);
   std::ifstream stream(to_path(path), std::ios::binary);
   if (!stream) return Checked<std::vector<std::uint8_t>>::bad("file.open_failed", path);
@@ -308,6 +317,89 @@ Checked<std::vector<std::uint8_t>> read_file_bytes(const std::string& path, std:
   return Checked<std::vector<std::uint8_t>>::good(std::move(bytes));
 }
 
+namespace {
+
+#ifdef _WIN32
+/// After a failed open or replace: whether it is worth another try. A virus scanner, an
+/// indexer or a reader that has the file open makes the call fail for a moment, so that
+/// kind of error is retried for about two seconds; a directory or a read-only file in the
+/// way is a lasting refusal.
+bool wait_for_other_user(const std::filesystem::path& path, int attempt) {
+  const DWORD error = ::GetLastError();
+  if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
+      error != ERROR_LOCK_VIOLATION) {
+    return false;
+  }
+  const DWORD attributes = ::GetFileAttributesW(path.c_str());
+  const bool lasting = attributes != INVALID_FILE_ATTRIBUTES &&
+                       (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+  if (lasting || attempt == 100) return false;
+  ::Sleep(20);
+  return true;
+}
+
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to) {
+  for (int attempt = 0;; ++attempt) {
+    if (::MoveFileExW(from.c_str(), to.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      return true;
+    }
+    if (!wait_for_other_user(to, attempt)) return false;
+  }
+}
+#endif
+
+/// Write a complete file and push it to the device, so that the rename that follows can
+/// never publish a name whose content is still only in the cache.
+bool write_through(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+#ifdef _WIN32
+  HANDLE file = INVALID_HANDLE_VALUE;
+  for (int attempt = 0; file == INVALID_HANDLE_VALUE; ++attempt) {
+    file = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE && !wait_for_other_user(path, attempt)) return false;
+  }
+  bool ok = true;
+  std::size_t written = 0;
+  while (ok && written < bytes.size()) {
+    constexpr std::size_t kChunk = 1U << 20;
+    const std::size_t left = bytes.size() - written;
+    const DWORD want = static_cast<DWORD>(left > kChunk ? kChunk : left);
+    DWORD done = 0;
+    ok = ::WriteFile(file, bytes.data() + written, want, &done, nullptr) != 0 && done != 0;
+    written += done;
+  }
+  ok = ok && ::FlushFileBuffers(file) != 0;
+  return ::CloseHandle(file) != 0 && ok;
+#else
+  const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (file < 0) return false;
+  bool ok = true;
+  std::size_t written = 0;
+  while (ok && written < bytes.size()) {
+    const ssize_t done = ::write(file, bytes.data() + written, bytes.size() - written);
+    if (done < 0 && errno == EINTR) continue;
+    ok = done > 0;
+    if (ok) written += static_cast<std::size_t>(done);
+  }
+  ok = ok && ::fsync(file) == 0;
+  return ::close(file) == 0 && ok;
+#endif
+}
+
+#ifndef _WIN32
+/// The new name is durable only once its directory is.
+bool sync_directory(const std::filesystem::path& directory) {
+  const int handle = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY);
+  if (handle < 0) return false;
+  const bool ok = ::fsync(handle) == 0;
+  ::close(handle);
+  return ok;
+}
+#endif
+
+}  // namespace
+
 Status write_file_atomic(const std::string& path, const std::vector<std::uint8_t>& bytes) {
   const std::filesystem::path target = to_path(path);
   if (target.has_parent_path()) {
@@ -316,30 +408,23 @@ Status write_file_atomic(const std::string& path, const std::vector<std::uint8_t
   }
   std::filesystem::path temporary = target;
   temporary += ".tmp";
-  {
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream) return Status::failure("file.open_failed", path);
-    if (!bytes.empty()) {
-      stream.write(reinterpret_cast<const char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
-    }
-    stream.flush();
-    if (!stream) return Status::failure("file.write_failed", path);
+  std::error_code ec;
+  if (!write_through(temporary, bytes)) {
+    std::filesystem::remove(temporary, ec);
+    return Status::failure("file.write_failed", path);
   }
 #ifdef _WIN32
-  if (!::MoveFileExW(temporary.c_str(), target.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    std::error_code ec;
+  if (!replace_file(temporary, target)) {
     std::filesystem::remove(temporary, ec);
     return Status::failure("file.replace_failed", path);
   }
 #else
-  std::error_code ec;
   std::filesystem::rename(temporary, target, ec);
   if (ec) {
     std::filesystem::remove(temporary, ec);
     return Status::failure("file.replace_failed", path);
   }
+  if (!sync_directory(target.parent_path())) return Status::failure("file.sync_failed", path);
 #endif
   return Status::success();
 }

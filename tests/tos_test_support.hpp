@@ -106,7 +106,8 @@ class TestRuntime {
     tos::LocalChannelOptions channel;
   };
 
-  explicit TestRuntime(Config config = {});
+  TestRuntime() : TestRuntime(Config{}) {}
+  explicit TestRuntime(Config config);
   ~TestRuntime();
   TestRuntime(const TestRuntime&) = delete;
   TestRuntime& operator=(const TestRuntime&) = delete;

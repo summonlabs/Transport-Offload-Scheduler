@@ -53,6 +53,10 @@ std::vector<std::uint8_t> StateStore::encode(const PersistedState& state) {
   payload.u32(static_cast<std::uint32_t>(boots.size()));
   for (WorkerBootId boot : boots) payload.u64(boot.value());
 
+  // A writer that ran into a bound holds a truncated body. Giving it a header with a
+  // matching checksum would replace a good state file with one that cannot be read.
+  if (!payload.ok()) return {};
+
   const std::vector<std::uint8_t>& body = payload.data();
   ByteWriter file(kMaxPersistedBytes);
   file.raw(kMagic.data(), kMagic.size());
@@ -61,6 +65,7 @@ std::vector<std::uint8_t> StateStore::encode(const PersistedState& state) {
   file.u32(static_cast<std::uint32_t>(body.size()));
   file.u32(crc32c(body.data(), body.size()));
   file.raw(body.data(), body.size());
+  if (!file.ok()) return {};
   return file.take();
 }
 
@@ -165,7 +170,12 @@ Checked<PersistedState> StateStore::decode(const std::uint8_t* data, std::size_t
     }
     previous_id = attempt.id.value();
     if (attempt.state == AttemptState::kCompleted || attempt.state == AttemptState::kFailed) {
-      if (!attempt.completion_committed) {
+      // A failure is also recorded without a completion: the send failed, or the worker
+      // refused the dispatch or reported a definitive failure.
+      const bool failed_without_completion =
+          attempt.state == AttemptState::kFailed &&
+          attempt.resolution == AttemptResolution::kAuthoritativeFailure;
+      if (!attempt.completion_committed && !failed_without_completion) {
         return Checked<PersistedState>::bad("state.impossible_attempt_lifecycle",
                                             "terminal result without a committed completion");
       }
@@ -213,7 +223,13 @@ Status StateStore::save(const PersistedState& state) const {
   if (path_.empty()) return Status::failure("state.no_path");
   if (!is_safe_state_path(path_)) return Status::failure("state.unsafe_path", path_);
   const std::vector<std::uint8_t> bytes = encode(state);
-  if (bytes.size() > kMaxPersistedBytes) return Status::failure("state.too_large");
+  if (bytes.empty()) return Status::failure("state.too_large");
+  // The file on disk is replaced only by one that can be loaded again.
+  const Checked<PersistedState> readable = decode(bytes);
+  if (!readable.ok()) {
+    return Status::failure("state.not_loadable",
+                           readable.status.code + " " + readable.status.message);
+  }
   return write_file_atomic(path_, bytes);
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2026 Summon Software Labs. Apache License 2.0.
 #include "tos/dist/client.hpp"
 
+#include <algorithm>
 #include <utility>
 
 #include "tos/util/log.hpp"
@@ -15,10 +16,22 @@ struct CoordinatorClient::Impl {
   CoordinatorEpoch epoch;
   bool connected{false};
 
+  /// One request, one answer. After a failure part of an answer may still be on its way,
+  /// and the next request would read it as its own: the connection is not used again.
   [[nodiscard]] Checked<Frame> exchange(MessageType type, const std::vector<std::uint8_t>& payload) {
+    if (!socket.valid()) return Checked<Frame>::bad("client.not_connected");
     auto encoded = encode_frame(type, payload, config.max_frame_bytes);
     if (!encoded.ok()) return Checked<Frame>::bad(encoded.status.code, encoded.status.message);
-    const Status sent = socket.send_all(encoded.value.data(), encoded.value.size());
+    Checked<Frame> answer = transfer(encoded.value);
+    if (!answer.ok()) {
+      socket.close();
+      connected = false;
+    }
+    return answer;
+  }
+
+  [[nodiscard]] Checked<Frame> transfer(const std::vector<std::uint8_t>& request) {
+    const Status sent = socket.send_all(request.data(), request.size());
     if (!sent) return Checked<Frame>::bad(sent.code, sent.message);
 
     std::vector<std::uint8_t> header(kFrameHeaderBytes);
@@ -38,6 +51,19 @@ struct CoordinatorClient::Impl {
     return decode_frame(buffer.data(), buffer.size(), config.max_frame_bytes);
   }
 };
+
+namespace {
+
+/// The status of an answer that has another type than the one asked for.
+Status unexpected_answer(const Frame& frame) {
+  ErrorMessage error;
+  if (frame.type == MessageType::kError && decode(frame.payload, error)) {
+    return Status::failure(error.code, error.detail);
+  }
+  return Status::failure("client.unexpected_response");
+}
+
+}  // namespace
 
 CoordinatorClient::CoordinatorClient(ClientConfig config) : impl_(std::make_unique<Impl>()) {
   impl_->config = std::move(config);
@@ -129,7 +155,8 @@ Checked<QueryResponseMessage> CoordinatorClient::query(QueryKind kind, std::uint
   auto frame = impl_->exchange(MessageType::kQueryRequest, encode(message));
   if (!frame.ok()) return Checked<QueryResponseMessage>::bad(frame.status.code, frame.status.message);
   if (frame.value.type != MessageType::kQueryResponse) {
-    return Checked<QueryResponseMessage>::bad("client.unexpected_response");
+    const Status refused = unexpected_answer(frame.value);
+    return Checked<QueryResponseMessage>::bad(refused.code, refused.message);
   }
   QueryResponseMessage response;
   if (!decode(frame.value.payload, response)) {
@@ -148,7 +175,8 @@ Checked<AdminResponseMessage> CoordinatorClient::admin(AdminAction action, std::
   auto frame = impl_->exchange(MessageType::kAdminRequest, encode(message));
   if (!frame.ok()) return Checked<AdminResponseMessage>::bad(frame.status.code, frame.status.message);
   if (frame.value.type != MessageType::kAdminResponse) {
-    return Checked<AdminResponseMessage>::bad("client.unexpected_response");
+    const Status refused = unexpected_answer(frame.value);
+    return Checked<AdminResponseMessage>::bad(refused.code, refused.message);
   }
   AdminResponseMessage response;
   if (!decode(frame.value.payload, response)) {

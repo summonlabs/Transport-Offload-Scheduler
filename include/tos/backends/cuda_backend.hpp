@@ -143,7 +143,8 @@ class CudaBackend : public IExecutionBackend {
     WorkerBootId worker_boot;
   };
 
-  explicit CudaBackend(Options options = {});
+  CudaBackend() : CudaBackend(Options{}) {}
+  explicit CudaBackend(Options options);
   ~CudaBackend() override;
   CudaBackend(const CudaBackend&) = delete;
   CudaBackend& operator=(const CudaBackend&) = delete;

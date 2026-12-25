@@ -30,7 +30,8 @@ class CpuBackend : public IExecutionBackend {
     std::string parent_host;
   };
 
-  explicit CpuBackend(Options options = {});
+  CpuBackend() : CpuBackend(Options{}) {}
+  explicit CpuBackend(Options options);
   ~CpuBackend() override;
 
   [[nodiscard]] std::string_view name() const noexcept override;

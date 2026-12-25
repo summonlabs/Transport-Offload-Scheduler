@@ -2,6 +2,8 @@
 #include "tos/core/reservation.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +23,9 @@ struct ReservationLedger::Impl {
     mutable std::mutex mutex;
     std::unordered_map<std::uint64_t, Reservation> reservations;
     std::unordered_map<std::uint64_t, DomainAccounting> accounting;
+    /// Closed reservations, oldest first. They are kept so that a second release is
+    /// refused by name, but only the most recent ones.
+    std::deque<std::uint64_t> closed;
     std::uint64_t counter{0};
   };
 
@@ -39,8 +44,22 @@ struct ReservationLedger::Impl {
     return index - 1;
   }
 
+  /// Record that a reservation is closed. The caller holds the shard's mutex and must
+  /// not use a reference to an older reservation afterwards.
+  void close(Shard& shard, std::uint64_t id) {
+    outstanding.fetch_sub(1);
+    shard.closed.push_back(id);
+    const std::size_t keep = std::max<std::size_t>(1, kMaxOutstandingReservations / shard_count);
+    while (shard.closed.size() > keep) {
+      shard.reservations.erase(shard.closed.front());
+      shard.closed.pop_front();
+    }
+  }
+
   std::size_t shard_count{1};
   std::vector<std::unique_ptr<Shard>> shards;
+  std::atomic<std::uint64_t> outstanding{0};
+  std::atomic<std::uint64_t> max_outstanding{kMaxOutstandingReservations};
 };
 
 ReservationLedger::ReservationLedger(std::size_t shard_count) : impl_(std::make_unique<Impl>(shard_count)) {}
@@ -59,7 +78,28 @@ Status ReservationLedger::set_capacity(ExecutionDomainId domain, const CapacityV
   }
   accounting.domain = domain;
   accounting.capacity = capacity;
+  if (capacity == CapacityVector{} && accounting.active_count == 0 && accounting.committed_count == 0 &&
+      accounting.released_count == 0 && accounting.rolled_back_count == 0 &&
+      accounting.invalidated_count == 0) {
+    shard.accounting.erase(domain.value());  // nothing was ever governed under this identity
+  }
   return Status::success();
+}
+
+void ReservationLedger::set_max_outstanding(std::size_t maximum) noexcept {
+  impl_->max_outstanding.store(maximum);
+}
+
+bool ReservationLedger::covers_outstanding(ExecutionDomainId domain,
+                                           const CapacityVector& capacity) const {
+  Impl::Shard& shard = *impl_->shards[impl_->shard_for_domain(domain)];
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  const auto found = shard.accounting.find(domain.value());
+  if (found == shard.accounting.end()) return true;
+  for (std::size_t k = 0; k < capacity.size(); ++k) {
+    if (found->second.reserved[k] + found->second.committed[k] > capacity[k]) return false;
+  }
+  return true;
 }
 
 Checked<ReservationId> ReservationLedger::acquire(const ReservationRequest& request) {
@@ -84,6 +124,11 @@ Checked<ReservationId> ReservationLedger::acquire(const ReservationRequest& requ
     }
   }
 
+  if (impl_->outstanding.fetch_add(1) >= impl_->max_outstanding.load()) {
+    impl_->outstanding.fetch_sub(1);
+    return Checked<ReservationId>::bad("reservation.limit_reached");
+  }
+
   Reservation reservation;
   reservation.domain = request.domain;
   reservation.domain_generation = request.domain_generation;
@@ -93,10 +138,11 @@ Checked<ReservationId> ReservationLedger::acquire(const ReservationRequest& requ
   reservation.operation = request.operation;
   reservation.amounts = request.amounts;
   reservation.state = ReservationState::kActive;
-  shard.counter += 1;
-  if (shard.counter >= (1ULL << kShardShift)) {
+  if (shard.counter + 1 >= (1ULL << kShardShift)) {
+    impl_->outstanding.fetch_sub(1);
     return Checked<ReservationId>::bad("reservation.id_space_exhausted");
   }
+  shard.counter += 1;
   reservation.id = ReservationId((shard_prefix(index) << kShardShift) | shard.counter);
   reservation.sequence = reservation.id.value();
 
@@ -177,6 +223,7 @@ Status ReservationLedger::release(ReservationId id, std::string_view reason) {
   reservation.state = ReservationState::kReleased;
   reservation.close_reason = bounded_text(reason);
   accounting.released_count += 1;
+  impl_->close(shard, id.value());
   return Status::success();
 }
 
@@ -201,6 +248,7 @@ Status ReservationLedger::rollback(ReservationId id, std::string_view reason) {
   accounting.rolled_back_count += 1;
   reservation.state = ReservationState::kRolledBack;
   reservation.close_reason = bounded_text(reason);
+  impl_->close(shard, id.value());
   return Status::success();
 }
 
@@ -208,8 +256,9 @@ std::size_t ReservationLedger::invalidate_domain(ExecutionDomainId domain, std::
   const std::size_t index = impl_->shard_for_domain(domain);
   Impl::Shard& shard = *impl_->shards[index];
   std::lock_guard<std::mutex> lock(shard.mutex);
-  std::size_t affected = 0;
+  std::vector<std::uint64_t> closed;
   DomainAccounting& accounting = shard.accounting[domain.value()];
+  accounting.domain = domain;
   for (auto& entry : shard.reservations) {
     Reservation& reservation = entry.second;
     if (reservation.domain != domain) continue;
@@ -229,9 +278,11 @@ std::size_t ReservationLedger::invalidate_domain(ExecutionDomainId domain, std::
     reservation.state = ReservationState::kInvalidated;
     reservation.close_reason = bounded_text(reason);
     accounting.invalidated_count += 1;
-    ++affected;
+    closed.push_back(entry.first);
   }
-  return affected;
+  std::sort(closed.begin(), closed.end());
+  for (std::uint64_t id : closed) impl_->close(shard, id);
+  return closed.size();
 }
 
 bool ReservationLedger::get(ReservationId id, Reservation& out) const {

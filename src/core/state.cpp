@@ -2,6 +2,7 @@
 #include "tos/core/state.hpp"
 
 #include <algorithm>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -19,6 +20,13 @@ bool same_capability(const CapabilitySet& a, const CapabilitySet& b) {
          a.driver_backend_version == b.driver_backend_version &&
          a.firmware_generation == b.firmware_generation && a.accelerator_arch == b.accelerator_arch &&
          a.backend_family == b.backend_family;
+}
+
+/// Whether two records make the same claim: the proven set, who stands behind it and
+/// whether it is proof at all.
+bool same_claim(const CapabilityRecord& a, const CapabilityRecord& b) {
+  return same_capability(a.capability, b.capability) && a.authoritative == b.authoritative &&
+         a.provenance == b.provenance;
 }
 
 bool same_load(const DomainLoadEvidence& a, const DomainLoadEvidence& b) {
@@ -48,12 +56,35 @@ bool same_compatibility(const DomainCompatibility& a, const DomainCompatibility&
 
 bool same_capacity(const CapacityVector& a, const CapacityVector& b) { return a == b; }
 
+/// Fence reasons are persisted and must satisfy validate_domain_record() when they are
+/// read back, so everything outside printable ASCII is replaced here.
+std::string fence_text(std::string_view reason) {
+  std::string text = bounded_text(reason);
+  for (char& c : text) {
+    if (static_cast<unsigned char>(c) > 0x7E) c = '?';
+  }
+  return text;
+}
+
+/// Replace a stored record only when the result is still a valid record. What is
+/// accepted here is persisted, and recovery refuses a record that breaks a bound.
+Status commit_record(ExecutionDomainRecord& current, ExecutionDomainRecord&& next) {
+  const Status valid = validate_domain_record(next);
+  if (!valid) return valid;
+  current = std::move(next);
+  return Status::success();
+}
+
 }  // namespace
 
 struct DomainRegistry::Impl {
   mutable std::shared_mutex mutex;
   std::unordered_map<std::uint64_t, ExecutionDomainRecord> domains;
   std::unordered_map<std::string, std::uint64_t> by_name;
+  /// Last generation of every removed identity. A domain registered again under the same
+  /// identity continues above it, so a plan bound to the removed domain stays stale.
+  std::unordered_map<std::uint64_t, std::uint64_t> removed_generations;
+  std::uint64_t removed_floor{0};  ///< stands in for entries dropped at the bound
   std::uint64_t mutation_sequence{0};
   std::size_t max_domains{kMaxExecutionDomains};
 };
@@ -72,24 +103,44 @@ Status DomainRegistry::set_max_domains(std::size_t maximum) {
   return Status::success();
 }
 
-Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& record,
-                                                   bool allow_generation_regression) {
-  const Status valid = validate_domain_record(record);
+Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& record_in,
+                                                   bool allow_generation_regression,
+                                                   const WorkerAuthority* authority) {
+  const Status valid = validate_domain_record(record_in);
   if (!valid) return Checked<DomainUpdateResult>::bad(valid.code, valid.message);
+  if (!allow_generation_regression &&
+      record_in.generation.value() == ExecutionDomainGeneration::saturated()) {
+    // A saturated generation can never advance again, so no later change of the domain
+    // could invalidate a plan bound to it.
+    return Checked<DomainUpdateResult>::bad("domain.generation_exhausted");
+  }
+  ExecutionDomainRecord record = record_in;
+  record.capability.capability.canonicalize();
 
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+  if (authority != nullptr && authority->fenced_boot_id(record.worker_boot)) {
+    return Checked<DomainUpdateResult>::bad("worker.boot_fenced",
+                                            "a fenced worker incarnation cannot publish a domain");
+  }
   const auto existing = impl_->domains.find(record.id.value());
+  // Names are unique: recovery refuses a durable state in which two domains share one.
+  const auto name_owner = impl_->by_name.find(record.name);
+  if (name_owner != impl_->by_name.end() && name_owner->second != record.id.value()) {
+    return Checked<DomainUpdateResult>::bad("domain.name_conflict", record.name);
+  }
+
   if (existing == impl_->domains.end()) {
     if (impl_->domains.size() >= impl_->max_domains) {
       return Checked<DomainUpdateResult>::bad("domain.limit_reached");
     }
-    const auto name_owner = impl_->by_name.find(record.name);
-    if (name_owner != impl_->by_name.end() && name_owner->second != record.id.value()) {
-      return Checked<DomainUpdateResult>::bad("domain.name_conflict", record.name);
-    }
     ExecutionDomainRecord stored = record;
-    stored.capability.capability.canonicalize();
     if (!stored.generation.published()) stored.generation = ExecutionDomainGeneration::first();
+    const auto removed = impl_->removed_generations.find(stored.id.value());
+    const std::uint64_t floor =
+        removed != impl_->removed_generations.end() ? removed->second : impl_->removed_floor;
+    if (!allow_generation_regression && stored.generation.value() <= floor) {
+      stored.generation = ExecutionDomainGeneration(floor).next();
+    }
     if (!stored.capability.generation.published()) {
       stored.capability.generation = CapabilityGeneration::first();
     }
@@ -124,7 +175,7 @@ Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& 
   }
   if (!allow_generation_regression && !incarnation_changed &&
       record.generation.value() == current.generation.value() && record.generation.published() &&
-      !same_capability(record.capability.capability, current.capability.capability)) {
+      !same_claim(record.capability, current.capability)) {
     return Checked<DomainUpdateResult>::bad(
         "domain.capability_conflict",
         "capability content changed without advancing the domain generation");
@@ -133,8 +184,7 @@ Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& 
   // Generation families that the coordinator owns are driven by content, not by the
   // publisher's counter: a record whose content is unchanged keeps the authoritative
   // generation, so an unrelated re-publication cannot invalidate dependent plans.
-  const bool capability_content_changed =
-      !same_capability(record.capability.capability, current.capability.capability);
+  const bool capability_content_changed = !same_claim(record.capability, current.capability);
   const bool locality_content_changed = !same_locality(record.locality, current.locality);
   const bool topology_content_changed = !same_topology(record.topology, current.topology);
   const bool compatibility_content_changed =
@@ -164,14 +214,25 @@ Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& 
     kind = DomainUpdateKind::kFenced;
   }
 
-  const ExecutionDomainGeneration next_generation =
+  ExecutionDomainGeneration next_generation =
       incarnation_changed ? current.generation.next()
                           : (record.generation.published() &&
                                      record.generation.value() > current.generation.value()
                                  ? record.generation
                                  : current.generation);
+  // Facts a plan was decided on that have no generation of their own (or one that is not
+  // checked by default) must still invalidate the plan when they change.
+  const bool record_changed =
+      record.type != current.type || record.provenance != current.provenance ||
+      record.isolation != current.isolation || record.fenced != current.fenced ||
+      record.backend_generation.value() > current.backend_generation.value() ||
+      !same_capacity(record.capacity, current.capacity) || capability_content_changed ||
+      locality_content_changed || topology_content_changed || compatibility_content_changed;
+  if (!allow_generation_regression && record_changed && next_generation == current.generation) {
+    next_generation = current.generation.next();
+  }
+
   ExecutionDomainRecord stored = record;
-  stored.capability.capability.canonicalize();
   stored.generation = next_generation;
   stored.registration_sequence = current.registration_sequence;
   if (incarnation_changed) {
@@ -192,7 +253,6 @@ Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& 
       stored.capability.publisher = record.capability.publisher.valid()
                                         ? record.capability.publisher
                                         : record.worker_boot;
-      stored.publisher_sequence.capability = record.capability.generation.value();
     } else {
       stored.capability = current.capability;
     }
@@ -216,11 +276,28 @@ Checked<DomainUpdateResult> DomainRegistry::upsert(const ExecutionDomainRecord& 
     }
     stored.fenced = record.fenced || current.fenced;
     if (current.fenced && !record.fenced) stored.fence_reason = current.fence_reason;
+    // How far this incarnation's publications were consumed is remembered across a
+    // re-publication of the record; otherwise an older publication would count as new.
+    stored.publisher_sequence = current.publisher_sequence;
     if (stored.publisher_sequence.boot != record.worker_boot) {
       stored.publisher_sequence = PublisherSequence{};
       stored.publisher_sequence.boot = record.worker_boot;
     }
+    if (capability_content_changed) {
+      stored.publisher_sequence.capability = std::max(stored.publisher_sequence.capability,
+                                                      record.capability.generation.value());
+    }
+    if (record.load.published()) {
+      PublisherSequence& consumed = stored.publisher_sequence;
+      consumed.load = std::max(consumed.load, record.load.load_generation.value());
+      consumed.queue = std::max(consumed.queue, record.load.queue_generation.value());
+      consumed.health = std::max(consumed.health, record.load.health_generation.value());
+    } else if (!stored.fenced) {
+      stored.load = current.load;  // a record without load evidence says nothing about load
+    }
   }
+  const Status storable = validate_domain_record(stored);
+  if (!storable) return Checked<DomainUpdateResult>::bad(storable.code, storable.message);
   impl_->by_name.erase(current.name);
   impl_->by_name[stored.name] = stored.id.value();
   current = std::move(stored);
@@ -244,10 +321,14 @@ Status DomainRegistry::publish_capability(const CapabilityRecord& capability) {
     return Status::failure("domain.capability_without_publisher",
                            "a capability record must name the incarnation that proved it");
   }
-  CapabilitySet canonical = capability.capability;
-  canonical.canonicalize();
+  if (current.worker_boot.valid() && publisher != current.worker_boot) {
+    return Status::failure("domain.publisher_not_owner",
+                           "only the incarnation that owns the domain may publish its evidence");
+  }
+  CapabilityRecord claim = capability;
+  claim.capability.canonicalize();
   const bool same_publisher = current.publisher_sequence.boot == publisher;
-  const bool content_changed = !same_capability(canonical, current.capability.capability);
+  const bool content_changed = !same_claim(claim, current.capability);
   if (same_publisher) {
     if (capability.generation.value() <= current.publisher_sequence.capability) {
       // A duplicate or reordered publication from the same incarnation. Identical
@@ -265,29 +346,33 @@ Status DomainRegistry::publish_capability(const CapabilityRecord& capability) {
       current.capability.publisher = publisher;
       return Status::success();
     }
-  } else {
+  }
+
+  ExecutionDomainRecord next = current;
+  if (!same_publisher) {
     // A different incarnation publishes with its own counter space: the coordinator
     // re-bases the authoritative generation and starts a fresh watermark.
-    current.publisher_sequence = PublisherSequence{};
-    current.publisher_sequence.boot = publisher;
+    next.publisher_sequence = PublisherSequence{};
+    next.publisher_sequence.boot = publisher;
   }
-  current.capability.capability = std::move(canonical);
-  current.capability.generation = current.capability.generation.next();
-  current.capability.publisher = publisher;
-  current.publisher_sequence.capability = capability.generation.value();
-  current.capability.provenance = capability.provenance;
-  current.capability.authoritative = capability.authoritative;
-  if (capability.evidence.published()) current.capability.evidence = capability.evidence;
+  next.capability.capability = std::move(claim.capability);
+  next.capability.generation = current.capability.generation.next();
+  next.capability.publisher = publisher;
+  next.publisher_sequence.capability = capability.generation.value();
+  next.capability.provenance = capability.provenance;
+  next.capability.authoritative = capability.authoritative;
+  if (capability.evidence.published()) next.capability.evidence = capability.evidence;
   // Content that actually changed is a new domain state: the domain generation moves
   // so that any plan bound to the previous capability is invalidated.
-  if (content_changed) {
-    current.generation = ExecutionDomainGeneration(current.generation.value() + 1);
-  }
+  if (content_changed) next.generation = current.generation.next();
+  const Status stored = commit_record(current, std::move(next));
+  if (!stored) return stored;
   ++impl_->mutation_sequence;
   return Status::success();
 }
 
-Status DomainRegistry::publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load) {
+Status DomainRegistry::publish_load(ExecutionDomainId domain, const DomainLoadEvidence& load,
+                                    WorkerBootId publisher) {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
   const auto found = impl_->domains.find(domain.value());
   if (found == impl_->domains.end()) return Status::failure("domain.not_registered");
@@ -300,23 +385,34 @@ Status DomainRegistry::publish_load(ExecutionDomainId domain, const DomainLoadEv
     return Status::failure("domain.load_without_incarnation",
                            "load evidence requires an owning worker incarnation");
   }
+  if (publisher.valid() && publisher != current.worker_boot) {
+    return Status::failure("domain.publisher_not_owner",
+                           "only the incarnation that owns the domain may publish its evidence");
+  }
   const bool same_publisher = current.publisher_sequence.boot == current.worker_boot;
-  const bool advanced = load.health_generation.value() > current.publisher_sequence.health ||
-                        load.queue_generation.value() > current.publisher_sequence.queue ||
-                        load.load_generation.value() > current.publisher_sequence.load;
+  const PublisherSequence& consumed = current.publisher_sequence;
+  const bool regressed = load.health_generation.value() < consumed.health ||
+                         load.queue_generation.value() < consumed.queue ||
+                         load.load_generation.value() < consumed.load;
+  const bool advanced = !regressed && (load.health_generation.value() > consumed.health ||
+                                       load.queue_generation.value() > consumed.queue ||
+                                       load.load_generation.value() > consumed.load);
   if (same_publisher && !advanced) {
     if (same_load(load, current.load)) return Status::success();
     return Status::failure("domain.load_stale_publication",
                            "load sequence did not advance within one incarnation");
   }
+  ExecutionDomainRecord next = current;
   if (!same_publisher) {
-    current.publisher_sequence = PublisherSequence{};
-    current.publisher_sequence.boot = current.worker_boot;
+    next.publisher_sequence = PublisherSequence{};
+    next.publisher_sequence.boot = current.worker_boot;
   }
-  current.publisher_sequence.load = load.load_generation.value();
-  current.publisher_sequence.queue = load.queue_generation.value();
-  current.publisher_sequence.health = load.health_generation.value();
-  current.load = load;
+  next.publisher_sequence.load = load.load_generation.value();
+  next.publisher_sequence.queue = load.queue_generation.value();
+  next.publisher_sequence.health = load.health_generation.value();
+  next.load = load;
+  const Status stored = commit_record(current, std::move(next));
+  if (!stored) return stored;
   ++impl_->mutation_sequence;
   return Status::success();
 }
@@ -332,8 +428,11 @@ Status DomainRegistry::publish_locality(ExecutionDomainId domain, const DomainLo
   if (!locality.generation.published()) {
     return Status::failure("domain.locality_not_published");
   }
-  current.locality = locality;
-  current.generation = ExecutionDomainGeneration(current.generation.value() + 1);
+  ExecutionDomainRecord next = current;
+  next.locality = locality;
+  next.generation = current.generation.next();
+  const Status stored = commit_record(current, std::move(next));
+  if (!stored) return stored;
   ++impl_->mutation_sequence;
   return Status::success();
 }
@@ -347,8 +446,11 @@ Status DomainRegistry::publish_topology(ExecutionDomainId domain, const DomainTo
     return Status::failure("domain.topology_generation_regression");
   }
   if (!topology.generation.published()) return Status::failure("domain.topology_not_published");
-  current.topology = topology;
-  current.generation = ExecutionDomainGeneration(current.generation.value() + 1);
+  ExecutionDomainRecord next = current;
+  next.topology = topology;
+  next.generation = current.generation.next();
+  const Status stored = commit_record(current, std::move(next));
+  if (!stored) return stored;
   ++impl_->mutation_sequence;
   return Status::success();
 }
@@ -365,8 +467,11 @@ Status DomainRegistry::publish_compatibility(ExecutionDomainId domain,
   if (!compatibility.generation.published()) {
     return Status::failure("domain.compatibility_not_published");
   }
-  current.compatibility = compatibility;
-  current.generation = ExecutionDomainGeneration(current.generation.value() + 1);
+  ExecutionDomainRecord next = current;
+  next.compatibility = compatibility;
+  next.generation = current.generation.next();
+  const Status stored = commit_record(current, std::move(next));
+  if (!stored) return stored;
   ++impl_->mutation_sequence;
   return Status::success();
 }
@@ -384,7 +489,7 @@ Status DomainRegistry::publish_capacity(ExecutionDomainId domain, const Capacity
   const auto found = impl_->domains.find(domain.value());
   if (found == impl_->domains.end()) return Status::failure("domain.not_registered");
   found->second.capacity = capacity;
-  found->second.generation = ExecutionDomainGeneration(found->second.generation.value() + 1);
+  found->second.generation = found->second.generation.next();
   ++impl_->mutation_sequence;
   return Status::success();
 }
@@ -396,8 +501,8 @@ Status DomainRegistry::fence(ExecutionDomainId domain, std::string_view reason) 
   ExecutionDomainRecord& current = found->second;
   if (!current.fenced) {
     current.fenced = true;
-    current.fence_reason = bounded_text(reason);
-    current.generation = ExecutionDomainGeneration(current.generation.value() + 1);
+    current.fence_reason = fence_text(reason);
+    current.generation = current.generation.next();
     current.load = DomainLoadEvidence{};
   }
   ++impl_->mutation_sequence;
@@ -411,8 +516,8 @@ std::size_t DomainRegistry::fence_worker_boot(WorkerBootId boot, std::string_vie
     ExecutionDomainRecord& record = entry.second;
     if (record.worker_boot == boot && !record.fenced) {
       record.fenced = true;
-      record.fence_reason = bounded_text(reason);
-      record.generation = ExecutionDomainGeneration(record.generation.value() + 1);
+      record.fence_reason = fence_text(reason);
+      record.generation = record.generation.next();
       record.load = DomainLoadEvidence{};
       ++affected;
     }
@@ -425,6 +530,13 @@ Status DomainRegistry::remove(ExecutionDomainId domain) {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
   const auto found = impl_->domains.find(domain.value());
   if (found == impl_->domains.end()) return Status::failure("domain.not_registered");
+  if (impl_->removed_generations.size() >= kMaxExecutionDomains) {
+    for (const auto& entry : impl_->removed_generations) {
+      impl_->removed_floor = std::max(impl_->removed_floor, entry.second);
+    }
+    impl_->removed_generations.clear();
+  }
+  impl_->removed_generations[domain.value()] = found->second.generation.value();
   impl_->by_name.erase(found->second.name);
   impl_->domains.erase(found);
   ++impl_->mutation_sequence;
@@ -484,10 +596,10 @@ Status DomainRegistry::mark_domain_evidence_stale(ExecutionDomainId domain,
   ExecutionDomainRecord& record = found->second;
   const bool had_evidence = record.load.published();
   record.load = DomainLoadEvidence{};
-  record.generation = ExecutionDomainGeneration(record.generation.value() + 1);
+  record.generation = record.generation.next();
   if (had_evidence) {
     // The withdrawal itself is the reason no plan may keep using the old evidence.
-    record.fence_reason = bounded_text(reason);
+    record.fence_reason = fence_text(reason);
     ++impl_->mutation_sequence;
   }
   return Status::success();
@@ -501,7 +613,7 @@ std::size_t DomainRegistry::mark_dynamic_evidence_stale(std::string_view reason)
     if (record.load.published()) ++affected;
     record.load = DomainLoadEvidence{};  // queue/load/health are never current after restart
     if (!record.fence_reason.empty()) {
-      record.fence_reason = bounded_text(reason);
+      record.fence_reason = fence_text(reason);
     }
   }
   if (affected > 0) ++impl_->mutation_sequence;
